@@ -7,6 +7,8 @@ using namespace metal;
 constant uint FC_NT [[function_constant(0)]];
 /* Optional pure-FP32 decode MMA override (default false -> half8x8->float8x8 tensor cores, KL ~ 1e-4!) */
 constant bool FC_DEC_F32 [[function_constant(1)]];
+/* Optional FP16 MoE Down ablation (default false -> pure FP32; true ONLY for Paper 1 SwiGLU overflow test) */
+constant bool FC_MOE_DN_F16 [[function_constant(2)]];
 
 /* Native 34-byte GGUF Q8_0 block (zero-copy directly from mmap'd shards) */
 struct block_q8_0 {
@@ -2490,7 +2492,10 @@ kernel void q4_moe_down_dedup_atomic_q8(
         device const char *p2 = b2.qs + ih * 16;
         device const char *p3 = b3.qs + ih * 16;
         device const float4 *x4 = (device const float4 *)(moe_act + (ulong(t) * 9 + slot) * 512) + y_off4;
-        float4 x0 = x4[0], x1 = x4[1], x2 = x4[2], x3 = x4[3];
+        float4 x0 = FC_MOE_DN_F16 ? float4(half4(x4[0])) : x4[0];
+        float4 x1 = FC_MOE_DN_F16 ? float4(half4(x4[1])) : x4[1];
+        float4 x2 = FC_MOE_DN_F16 ? float4(half4(x4[2])) : x4[2];
+        float4 x3 = FC_MOE_DN_F16 ? float4(half4(x4[3])) : x4[3];
         float s0 = simd_sum(float(b0.d) * (dot(float4(ld_s4_u16(p0)), x0) + dot(float4(ld_s4_u16(p0+4)), x1)
                                          + dot(float4(ld_s4_u16(p0+8)), x2) + dot(float4(ld_s4_u16(p0+12)), x3))) * wgt;
         float s1 = simd_sum(float(b1.d) * (dot(float4(ld_s4_u16(p1)), x0) + dot(float4(ld_s4_u16(p1+4)), x1)
@@ -2603,7 +2608,10 @@ kernel void q4_moe_down_dedup_par_q8(
         device const char *p2 = b2.qs + ih * 16;
         device const char *p3 = b3.qs + ih * 16;
         device const float4 *x4 = (device const float4 *)(moe_act + (ulong(t) * 9 + slot) * 512) + y_off4;
-        float4 x0 = x4[0], x1 = x4[1], x2 = x4[2], x3 = x4[3];
+        float4 x0 = FC_MOE_DN_F16 ? float4(half4(x4[0])) : x4[0];
+        float4 x1 = FC_MOE_DN_F16 ? float4(half4(x4[1])) : x4[1];
+        float4 x2 = FC_MOE_DN_F16 ? float4(half4(x4[2])) : x4[2];
+        float4 x3 = FC_MOE_DN_F16 ? float4(half4(x4[3])) : x4[3];
         float s0 = simd_sum(float(b0.d) * (dot(float4(ld_s4_u16(p0)), x0) + dot(float4(ld_s4_u16(p0+4)), x1)
                                          + dot(float4(ld_s4_u16(p0+8)), x2) + dot(float4(ld_s4_u16(p0+12)), x3)));
         float s1 = simd_sum(float(b1.d) * (dot(float4(ld_s4_u16(p1)), x0) + dot(float4(ld_s4_u16(p1+4)), x1)
@@ -2647,7 +2655,11 @@ kernel void q4_moe_down_dedup_par_q8(
             float4 w3 = float4(ld_s4_u16(pk + 12)) * d;
             for (uint j = 0; j < cnt; ++j) {
                 device const float4 *x4 = (device const float4 *)(moe_act + (ulong(toks[j]) * 9 + slots[j]) * 512) + y_off4;
-                float s = simd_sum(dot(w0, x4[0]) + dot(w1, x4[1]) + dot(w2, x4[2]) + dot(w3, x4[3]));
+                float4 vx0 = FC_MOE_DN_F16 ? float4(half4(x4[0])) : x4[0];
+                float4 vx1 = FC_MOE_DN_F16 ? float4(half4(x4[1])) : x4[1];
+                float4 vx2 = FC_MOE_DN_F16 ? float4(half4(x4[2])) : x4[2];
+                float4 vx3 = FC_MOE_DN_F16 ? float4(half4(x4[3])) : x4[3];
+                float s = simd_sum(dot(w0, vx0) + dot(w1, vx1) + dot(w2, vx2) + dot(w3, vx3));
                 if (lane == 0) moe_out[(ulong(toks[j]) * 9 + slots[j]) * 2048 + row] = s * wgts[j];
             }
         }
@@ -2675,19 +2687,35 @@ kernel void q4_moe_down_dedup_par_q8(
         simdgroup_float8x8 mc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
         for (uint g = sg_id; g < 8; g += 4) {
             uint kb = g * 64 + 16 * (fm >> 1) + 8 * (fm & 1);
-            float4 a0 = (sub_mask & (1u << fn))       ? *(device const float4 *)(xa + kb)     : float4(0.0f);
-            float4 a1 = (sub_mask & (1u << fn))       ? *(device const float4 *)(xa + kb + 4) : float4(0.0f);
-            float4 b0 = (sub_mask & (1u << (fn + 1))) ? *(device const float4 *)(xb + kb)     : float4(0.0f);
-            float4 b1 = (sub_mask & (1u << (fn + 1))) ? *(device const float4 *)(xb + kb + 4) : float4(0.0f);
-            simdgroup_float8x8 mb[8];
-            #pragma unroll
-            for (uint s = 0; s < 4; ++s) {
-                mb[s    ].thread_elements()[0] = a0[s]; mb[s    ].thread_elements()[1] = b0[s];
-                mb[s + 4].thread_elements()[0] = a1[s]; mb[s + 4].thread_elements()[1] = b1[s];
+            if (FC_MOE_DN_F16) {
+                half4 a0 = (sub_mask & (1u << fn))       ? half4(*(device const float4 *)(xa + kb))     : half4(0.0h);
+                half4 a1 = (sub_mask & (1u << fn))       ? half4(*(device const float4 *)(xa + kb + 4)) : half4(0.0h);
+                half4 b0 = (sub_mask & (1u << (fn + 1))) ? half4(*(device const float4 *)(xb + kb))     : half4(0.0h);
+                half4 b1 = (sub_mask & (1u << (fn + 1))) ? half4(*(device const float4 *)(xb + kb + 4)) : half4(0.0h);
+                simdgroup_half8x8 mb[8];
+                #pragma unroll
+                for (uint s = 0; s < 4; ++s) {
+                    mb[s    ].thread_elements()[0] = a0[s]; mb[s    ].thread_elements()[1] = b0[s];
+                    mb[s + 4].thread_elements()[0] = a1[s]; mb[s + 4].thread_elements()[1] = b1[s];
+                }
+                half wv[16];
+                dequant16_q8_0_h(wr0, g, fn, wv); mma16_accum(wv, mb, mc0);
+                dequant16_q8_0_h(wr1, g, fn, wv); mma16_accum(wv, mb, mc1);
+            } else {
+                float4 a0 = (sub_mask & (1u << fn))       ? *(device const float4 *)(xa + kb)     : float4(0.0f);
+                float4 a1 = (sub_mask & (1u << fn))       ? *(device const float4 *)(xa + kb + 4) : float4(0.0f);
+                float4 b0 = (sub_mask & (1u << (fn + 1))) ? *(device const float4 *)(xb + kb)     : float4(0.0f);
+                float4 b1 = (sub_mask & (1u << (fn + 1))) ? *(device const float4 *)(xb + kb + 4) : float4(0.0f);
+                simdgroup_float8x8 mb[8];
+                #pragma unroll
+                for (uint s = 0; s < 4; ++s) {
+                    mb[s    ].thread_elements()[0] = a0[s]; mb[s    ].thread_elements()[1] = b0[s];
+                    mb[s + 4].thread_elements()[0] = a1[s]; mb[s + 4].thread_elements()[1] = b1[s];
+                }
+                float wv[16];
+                dequant16_q8_0_f(wr0, g, fn, wv); mma16_accum_f(wv, mb, mc0);
+                dequant16_q8_0_f(wr1, g, fn, wv); mma16_accum_f(wv, mb, mc1);
             }
-            float wv[16];
-            dequant16_q8_0_f(wr0, g, fn, wv); mma16_accum_f(wv, mb, mc0);
-            dequant16_q8_0_f(wr1, g, fn, wv); mma16_accum_f(wv, mb, mc1);
         }
         red[(sg_id * 2 + 0) * 64 + 2 * lane + 0] = mc0.thread_elements()[0];
         red[(sg_id * 2 + 0) * 64 + 2 * lane + 1] = mc0.thread_elements()[1];
@@ -3666,4 +3694,14 @@ kernel void q4_df_top16_s2(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+}
+
+/* Opt-in per-layer 8192-float hidden-state snapshot (Paper 1 Exp 1.2b; zero overhead when unused) */
+kernel void q4_copy_f32_8192(
+    device const float4 *src  [[buffer(0)]],
+    device       float4 *dst  [[buffer(1)]],
+    constant     uint   &slot [[buffer(2)]],
+    uint gid                  [[thread_position_in_grid]])
+{
+    if (gid < 2048) dst[ulong(slot) * 2048 + gid] = src[gid];
 }

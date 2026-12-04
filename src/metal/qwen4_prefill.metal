@@ -160,7 +160,8 @@ kernel void q4_pf_gemm_q8(
             }
         }
     } else {
-        threadgroup uchar smem[8192];
+        threadgroup float4 smem_f4[512];
+        threadgroup uchar *smem = (threadgroup uchar *)smem_f4;
         threadgroup half *sa = (threadgroup half *)smem;
         threadgroup half *sb = (threadgroup half *)(smem + 4096);
         for (uint b = 0; b < nb; ++b) {
@@ -337,7 +338,8 @@ kernel void q4_pf_gemm_q8_hc_post(
             }
         }
     } else {
-        threadgroup uchar smem[8192];
+        threadgroup float4 smem_f4[512];
+        threadgroup uchar *smem = (threadgroup uchar *)smem_f4;
         threadgroup half *sa = (threadgroup half *)smem;
         threadgroup half *sb = (threadgroup half *)(smem + 4096);
         for (uint b = 0; b < nb; ++b) {
@@ -494,7 +496,8 @@ kernel void q4_pf_gemm_bf16(
             }
         }
     } else {
-        threadgroup uchar smem[8192];
+        threadgroup float4 smem_f4[512];
+        threadgroup uchar *smem = (threadgroup uchar *)smem_f4;
         threadgroup half *sa = (threadgroup half *)smem;
         threadgroup half *sb = (threadgroup half *)(smem + 4096);
         for (uint b = 0; b < nb; ++b) {
@@ -634,7 +637,8 @@ kernel void q4_pf_hc_down_bf16(
             }
         }
     } else {
-        threadgroup uchar smem[8192];
+        threadgroup float4 smem_f4[512];
+        threadgroup uchar *smem = (threadgroup uchar *)smem_f4;
         threadgroup half *sa = (threadgroup half *)smem;
         threadgroup half *sb = (threadgroup half *)(smem + 4096);
         for (uint b = 0; b < 256; ++b) {
@@ -773,7 +777,8 @@ kernel void q4_pf_hc_up_pre_bf16(
             }
         }
     } else {
-        threadgroup uchar smem[8192];
+        threadgroup float4 smem_f4[512];
+        threadgroup uchar *smem = (threadgroup uchar *)smem_f4;
         threadgroup half *sa = (threadgroup half *)smem;
         threadgroup half *sb = (threadgroup half *)(smem + 4096);
         for (uint st = 0; st < 4; ++st) {
@@ -920,7 +925,8 @@ kernel void q4_pf_hc_down_q8(
             }
         }
     } else {
-        threadgroup uchar smem[8192];
+        threadgroup float4 smem_f4[512];
+        threadgroup uchar *smem = (threadgroup uchar *)smem_f4;
         threadgroup half *sa = (threadgroup half *)smem;
         threadgroup half *sb = (threadgroup half *)(smem + 4096);
         for (uint b = 0; b < 256; ++b) {
@@ -1056,7 +1062,8 @@ kernel void q4_pf_hc_up_pre_q8(
             }
         }
     } else {
-        threadgroup uchar smem[8192];
+        threadgroup float4 smem_f4[512];
+        threadgroup uchar *smem = (threadgroup uchar *)smem_f4;
         threadgroup half *sa = (threadgroup half *)smem;
         threadgroup half *sb = (threadgroup half *)(smem + 4096);
         for (uint st = 0; st < 4; ++st) {
@@ -1196,7 +1203,8 @@ kernel void q4_pf_router_f32(
             for (uint dc = 0; dc < 16; ++dc) if (n0 + cb + dc < 257u) yp[dc] = sp[dc];
         }
     } else {
-        threadgroup uchar smem[8192];
+        threadgroup float4 smem_f4[512];
+        threadgroup uchar *smem = (threadgroup uchar *)smem_f4;
         threadgroup half *sa = (threadgroup half *)smem;
         threadgroup half *sb = (threadgroup half *)(smem + 4096);
         for (uint b = 0; b < 64; ++b) {
