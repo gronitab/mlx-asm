@@ -63,6 +63,13 @@ void ai_axpy_f32(float *dst, const float *src, float a, size_t n);
 void ai_add_f32(float *dst, const float *src, size_t n);
 void ai_rope_apply_f32(float *head, const float *cos_tab, const float *sin_tab, size_t half);
 
+/* Assembly Qwen4 / DFlash2 quant & LUT kernels (ARM64 NEON+TBL / x86-64 AVX2+F16C) */
+void  ai_iq4nl_dequant_blocks(const void *src, float *dst, size_t nblocks);
+void  ai_q8_0_dequant_mul_f32(const void *src_q8, const float *gate, float *dst, size_t nblocks);
+float ai_q8_0_dot_f32(const void *src_q8, const float *x, size_t nblocks);
+void  ai_bf16_to_q8_0_blocks(const uint16_t *src_bf16, void *dst_q8, size_t nblocks);
+void  ai_q8_0_to_q4_0_blocks(const void *src_q8, void *dst_q4, size_t nblocks);
+
 /* Optional Apple Metal GPU backend (enabled when AI_HAS_METAL=1 on macOS) */
 #ifdef AI_HAS_METAL
 typedef struct ai_metal_ctx ai_metal_ctx;

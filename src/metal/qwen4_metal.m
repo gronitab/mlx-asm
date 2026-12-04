@@ -307,11 +307,8 @@ static q4_slice_t q4_bind(id<MTLDevice> dev, q4_model_files_t *mf, const char *n
     return s;
 }
 
-static const int8_t KVALUES_IQ4NL[16] = {
-    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
-};
-
-/* Gather 16 x 128 = 2048 floats from IQ4_NL (type 20) per_layer_token_embd (72 bytes/row) */
+/* Gather 16 x 128 = 2048 floats from IQ4_NL (type 20) per_layer_token_embd (72 bytes/row)
+   using pure ARM64 NEON `tbl` 16-way hardware LUT assembly (ai_iq4nl_dequant_blocks)! */
 static void ple_gather_iq4nl_cpu(const q4_model_files_t *mf, const uint8_t *ple_base,
                                  const int32_t *hist, size_t len, float *dst)
 {
@@ -330,19 +327,7 @@ static void ple_gather_iq4nl_cpu(const q4_model_files_t *mf, const uint8_t *ple_
             uint64_t acc = 0;
             for (int k = 0; k < order; k++) acc ^= (uint64_t)ctx[k] * mf->ple_mult[k];
             uint64_t row = mf->ple_off[hi] + (acc % mf->ple_vsz[hi]);
-            const uint8_t *rptr = ple_base + row * 72; /* 4 blocks * 18 bytes */
-            float *out = dst + hi * 128;
-            for (int b = 0; b < 4; b++) {
-                const uint8_t *bp = rptr + b * 18;
-                uint16_t dh;
-                memcpy(&dh, bp, 2);
-                float d = ai_fp16_to_f32(dh);
-                const uint8_t *qs = bp + 2;
-                for (int j = 0; j < 16; j++) {
-                    out[b * 32 + j]      = (float)KVALUES_IQ4NL[qs[j] & 0x0Fu] * d;
-                    out[b * 32 + j + 16] = (float)KVALUES_IQ4NL[qs[j] >> 4]    * d;
-                }
-            }
+            ai_iq4nl_dequant_blocks(ple_base + row * 72, dst + hi * 128, 4);
         }
     }
 }
@@ -374,14 +359,7 @@ static id<MTLBuffer> q4_alloc(id<MTLDevice> dev, size_t n) {
     return b;
 }
 
-static uint16_t q4_f32_to_fp16(float x) {
-    __fp16 h = (__fp16)x;
-    uint16_t bits;
-    memcpy(&bits, &h, 2);
-    return bits;
-}
-
-/* Quantize BF16 tensor [n_elems] -> native 34-byte Q8_0 blocks in parallel on CPU (64 coarse chunks) */
+/* Quantize BF16 tensor [n_elems] -> native 34-byte Q8_0 blocks via ARM64 NEON assembly (64 chunks) */
 static void q4_bf16_to_q8(const uint16_t *src, uint8_t *dst, size_t n_elems)
 {
     size_t n_blocks = n_elems / 32;
@@ -391,31 +369,7 @@ static void q4_bf16_to_q8(const uint16_t *src, uint8_t *dst, size_t n_elems)
         size_t beg = c * per;
         size_t end = beg + per;
         if (end > n_blocks) end = n_blocks;
-        for (size_t b = beg; b < end; b++) {
-            const uint16_t *in = src + b * 32;
-            float vals[32];
-            float amax = 0.0f;
-            for (int i = 0; i < 32; i++) {
-                uint32_t u = ((uint32_t)in[i]) << 16;
-                float v;
-                memcpy(&v, &u, 4);
-                vals[i] = v;
-                float av = fabsf(v);
-                if (av > amax) amax = av;
-            }
-            float d = amax / 127.0f;
-            float id = (d > 0.0f) ? (1.0f / d) : 0.0f;
-            uint8_t *out = dst + b * 34;
-            uint16_t dh = q4_f32_to_fp16(d);
-            memcpy(out, &dh, 2);
-            int8_t *qs = (int8_t *)(out + 2);
-            for (int i = 0; i < 32; i++) {
-                int q = (int)lrintf(vals[i] * id);
-                if (q > 127) q = 127;
-                else if (q < -127) q = -127;
-                qs[i] = (int8_t)q;
-            }
-        }
+        if (beg < end) ai_bf16_to_q8_0_blocks(src + beg * 32, dst + beg * 34, end - beg);
     });
 }
 
@@ -441,19 +395,7 @@ typedef struct {
     q4_slice_t ffn_gate, ffn_up, ffn_down;
 } q4_df_layer_t;
 
-static void q4_dequant_q8_row256(const uint8_t *base, int32_t row, float *dst)
-{
-    const uint8_t *rp = base + (size_t)row * (8 * 34);
-    for (int b = 0; b < 8; b++) {
-        uint16_t dh;
-        memcpy(&dh, rp + b * 34, 2);
-        float d = ai_fp16_to_f32(dh);
-        const int8_t *qs = (const int8_t *)(rp + b * 34 + 2);
-        for (int j = 0; j < 32; j++) dst[b * 32 + j] = (float)qs[j] * d;
-    }
-}
-
-/* Quantize Q8_0 [n_blocks * 32] -> Q4_0 [n_blocks * 18B] in parallel on CPU (64 coarse chunks -> ~40ms!) */
+/* Quantize Q8_0 [n_blocks * 32] -> Q4_0 [n_blocks * 18B] via ARM64 NEON assembly (64 chunks) */
 static void q4_q8_to_q4_0(const uint8_t *src_q8, uint8_t *dst_q4, size_t n_blocks)
 {
     const size_t n_chunks = 64;
@@ -462,31 +404,7 @@ static void q4_q8_to_q4_0(const uint8_t *src_q8, uint8_t *dst_q4, size_t n_block
         size_t beg = c * per;
         size_t end = beg + per;
         if (end > n_blocks) end = n_blocks;
-        for (size_t b = beg; b < end; b++) {
-            const uint8_t *in = src_q8 + b * 34;
-            uint16_t dh;
-            memcpy(&dh, in, 2);
-            float d8 = ai_fp16_to_f32(dh);
-            const int8_t *qs8 = (const int8_t *)(in + 2);
-            int amax_i = 0;
-            for (int i = 0; i < 32; i++) {
-                int v = qs8[i] < 0 ? -qs8[i] : qs8[i];
-                if (v > amax_i) amax_i = v;
-            }
-            float d4 = (d8 * (float)amax_i) / 7.5f;
-            float inv = (d4 > 0.0f) ? (d8 / d4) : 0.0f;
-            uint8_t *out = dst_q4 + b * 18;
-            uint16_t d4h = q4_f32_to_fp16(d4);
-            memcpy(out, &d4h, 2);
-            uint8_t *qs4 = out + 2;
-            for (int i = 0; i < 16; i++) {
-                int q0 = (int)lrintf((float)qs8[i]      * inv) + 8;
-                int q1 = (int)lrintf((float)qs8[i + 16] * inv) + 8;
-                if (q0 < 0) q0 = 0; else if (q0 > 15) q0 = 15;
-                if (q1 < 0) q1 = 0; else if (q1 > 15) q1 = 15;
-                qs4[i] = (uint8_t)(q0 | (q1 << 4));
-            }
-        }
+        if (beg < end) ai_q8_0_to_q4_0_blocks(src_q8 + beg * 34, dst_q4 + beg * 18, end - beg);
     });
 }
 
@@ -1298,17 +1216,16 @@ static int q4_run_dflash(
         const float   *top_v  = (const float   *)[b_df_top_v contents];
         const float   *gates  = (const float   *)[b_df_sel_gate contents];
         int32_t prev = anchor;
-        float prev_vec[256], succ_vec[256], cond[256], scores[16];
+        float cond[256], scores[16];
         for (uint32_t t = 0; t < nd; t++) {
-            q4_dequant_q8_row256(df_sel_prev, prev, prev_vec);
-            const float *gt = gates + t * 256;
-            for (int r = 0; r < 256; r++) cond[r] = prev_vec[r] * gt[r];
+            /* Fused ARM64 NEON assembly: cond = dequant(sel_prev[prev]) * gates[t] */
+            ai_q8_0_dequant_mul_f32(df_sel_prev + (size_t)prev * 272, gates + t * 256, cond, 8);
             float best_s = -1e30f;
             int32_t best_id = top_id[t * 16];
             for (int k = 0; k < 16; k++) {
                 int32_t cid = top_id[t * 16 + k];
-                q4_dequant_q8_row256(df_sel_next, cid, succ_vec);
-                float dp = ai_dot_f32(succ_vec, cond, 256); /* ARM64 NEON assembly dot! */
+                /* Fused ARM64 NEON assembly: dot(dequant(sel_next[cid]), cond) with zero temp buffer! */
+                float dp = ai_q8_0_dot_f32(df_sel_next + (size_t)cid * 272, cond, 8);
                 float sc = top_v[t * 16 + k] + dp;
                 scores[k] = sc;
                 if (sc > best_s) { best_s = sc; best_id = cid; }

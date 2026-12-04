@@ -175,6 +175,107 @@ static int test_vec_ops(void)
         failures += !ok;
         free(h_ref); free(h_got); free(ct); free(st);
     }
+
+    /* Qwen4 / DFlash2 assembly kernels: iq4nl_dequant, q8_0_dequant_mul, q8_0_dot, bf16_to_q8_0, q8_0_to_q4_0 */
+    {
+        static const int8_t klut[16] = {
+            -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+        };
+        const size_t nb = 16;
+        uint8_t *iq4 = malloc(nb * 18);
+        srand(2001);
+        for (size_t b = 0; b < nb; b++) {
+            uint16_t dh = ai_f32_to_fp16(((float)rand() / RAND_MAX - 0.5f) * 0.2f);
+            memcpy(iq4 + b * 18, &dh, 2);
+            for (int j = 0; j < 16; j++) iq4[b * 18 + 2 + j] = (uint8_t)(rand() & 0xff);
+        }
+        float *ref = calloc(nb * 32, sizeof(float));
+        float *got = calloc(nb * 32, sizeof(float));
+        for (size_t b = 0; b < nb; b++) {
+            uint16_t dh; memcpy(&dh, iq4 + b * 18, 2);
+            float d = ai_fp16_to_f32(dh);
+            for (int j = 0; j < 16; j++) {
+                uint8_t byte = iq4[b * 18 + 2 + j];
+                ref[b * 32 + j]      = (float)klut[byte & 0x0fu] * d;
+                ref[b * 32 + j + 16] = (float)klut[byte >> 4]    * d;
+            }
+        }
+        ai_iq4nl_dequant_blocks(iq4, got, nb);
+        float d = max_abs_diff(ref, got, nb * 32);
+        int ok = d <= 1e-6f;
+        printf("iq4nl_deq   nb=%-5zu  max_diff=%.2e  %s\n", nb, d, ok ? "ok" : "FAIL");
+        failures += !ok;
+        free(iq4); free(ref); free(got);
+    }
+    {
+        const size_t nb = 8;
+        float *w_f = alloc_random_f32(nb * 32, 2002);
+        float *g_f = alloc_random_f32(nb * 32, 2003);
+        ai_block_q8_0 *wq = malloc(nb * sizeof(ai_block_q8_0));
+        ai_quantize_q8_0(w_f, wq, nb * 32);
+
+        float *ref_m = calloc(nb * 32, sizeof(float));
+        float *got_m = calloc(nb * 32, sizeof(float));
+        double ref_dot = 0.0;
+        for (size_t b = 0; b < nb; b++) {
+            float sc = ai_fp16_to_f32(wq[b].d);
+            for (int j = 0; j < 32; j++) {
+                float v = (float)wq[b].qs[j] * sc;
+                ref_m[b * 32 + j] = v * g_f[b * 32 + j];
+                ref_dot += (double)v * (double)g_f[b * 32 + j];
+            }
+        }
+        ai_q8_0_dequant_mul_f32(wq, g_f, got_m, nb);
+        float got_dot = ai_q8_0_dot_f32(wq, g_f, nb);
+        float dm = max_abs_diff(ref_m, got_m, nb * 32);
+        float dd = fabsf((float)ref_dot - got_dot);
+        int ok = (dm <= 1e-5f) && (dd <= 1e-4f);
+        printf("q8_sel_asm  nb=%-5zu  mul=%.2e  dot=%.2e  %s\n", nb, dm, dd, ok ? "ok" : "FAIL");
+        failures += !ok;
+        free(w_f); free(g_f); free(wq); free(ref_m); free(got_m);
+    }
+    {
+        const size_t nb = 16;
+        uint16_t *bf = malloc(nb * 32 * sizeof(uint16_t));
+        float *orig = alloc_random_f32(nb * 32, 2004);
+        for (size_t i = 0; i < nb * 32; i++) {
+            uint32_t u; memcpy(&u, &orig[i], 4);
+            bf[i] = (uint16_t)(u >> 16);
+        }
+        ai_block_q8_0 *q8 = calloc(nb, sizeof(ai_block_q8_0));
+        ai_bf16_to_q8_0_blocks(bf, q8, nb);
+        float max_err = 0.0f;
+        for (size_t b = 0; b < nb; b++) {
+            float d = ai_fp16_to_f32(q8[b].d);
+            for (int j = 0; j < 32; j++) {
+                uint32_t u = ((uint32_t)bf[b * 32 + j]) << 16;
+                float vf; memcpy(&vf, &u, 4);
+                float e = fabsf(vf - (float)q8[b].qs[j] * d);
+                if (e > max_err) max_err = e;
+            }
+        }
+        uint8_t *q4 = calloc(nb, 18);
+        ai_q8_0_to_q4_0_blocks(q8, q4, nb);
+        float max_q4_err = 0.0f;
+        for (size_t b = 0; b < nb; b++) {
+            uint16_t dh; memcpy(&dh, q4 + b * 18, 2);
+            float d4 = ai_fp16_to_f32(dh);
+            float d8 = ai_fp16_to_f32(q8[b].d);
+            for (int j = 0; j < 16; j++) {
+                uint8_t byte = q4[b * 18 + 2 + j];
+                float v0 = (float)((int)(byte & 0x0fu) - 8) * d4;
+                float v1 = (float)((int)(byte >> 4)    - 8) * d4;
+                float e0 = fabsf((float)q8[b].qs[j]      * d8 - v0);
+                float e1 = fabsf((float)q8[b].qs[j + 16] * d8 - v1);
+                if (e0 > max_q4_err) max_q4_err = e0;
+                if (e1 > max_q4_err) max_q4_err = e1;
+            }
+        }
+        int ok = (max_err <= 0.02f) && (max_q4_err <= 0.25f);
+        printf("q4_q8_asm   nb=%-5zu  bf16->q8=%.2e  q8->q4=%.2e  %s\n", nb, max_err, max_q4_err, ok ? "ok" : "FAIL");
+        failures += !ok;
+        free(bf); free(orig); free(q8); free(q4);
+    }
     return failures;
 }
 
