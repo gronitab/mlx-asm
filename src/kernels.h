@@ -46,6 +46,12 @@ typedef struct {
 void ai_matvec_q8_0_multi_mt(const ai_q8_proj_t *projs, int n_projs,
                              const ai_block_q8_0 *x, size_t nblocks, int nthreads);
 
+/* Batched 4-token Q8_0 matmul: Y[t*y_stride + r] = W[r] . X[t] for t in 0..3 */
+void ai_matmul_q8_0_b4(float *Y, const ai_block_q8_0 *W, const ai_block_q8_0 *X,
+                       size_t rows, size_t nblocks, size_t y_stride);
+void ai_matmul_q8_0_b4_mt(float *Y, const ai_block_q8_0 *W, const ai_block_q8_0 *X,
+                          size_t rows, size_t nblocks, size_t y_stride, int nthreads);
+
 /* RMSNorm: out[i] = x[i] * weight[i] / sqrt(mean(x^2) + eps) */
 void ai_rmsnorm_f32(float *out, const float *x, const float *weight, size_t n, float eps);
 void ref_rmsnorm_f32(float *out, const float *x, const float *weight, size_t n, float eps);

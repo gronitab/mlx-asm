@@ -7,6 +7,8 @@
 #include <unistd.h>
 #include "../model.h"
 
+#define AI_METAL_MAX_BATCH 64
+
 struct ai_metal_model {
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
@@ -20,9 +22,21 @@ struct ai_metal_model {
     id<MTLComputePipelineState> pso_gqa;
     id<MTLComputePipelineState> pso_argmax;
 
+    /* Batched prefill PSOs */
+    id<MTLComputePipelineState> pso_embed_batch;
+    id<MTLComputePipelineState> pso_rmsnorm_batch;
+    id<MTLComputePipelineState> pso_matmul_sg;
+    id<MTLComputePipelineState> pso_qk_both_batch;
+    id<MTLComputePipelineState> pso_gqa_batch;
+    id<MTLComputePipelineState> pso_silu_batch;
+
     id<MTLBuffer> gguf_buf;
     id<MTLBuffer> x, q, attn_out, gate, logits, argmax_out;
     id<MTLBuffer> k_cache, v_cache;
+
+    /* Batched prefill scratch (up to AI_METAL_MAX_BATCH tokens) */
+    id<MTLBuffer> b_toks, b_x, b_xn, b_q, b_attn_out, b_gate, b_up;
+
     double last_gpu_sec;
     char device_name[128];
 };
@@ -37,6 +51,16 @@ typedef struct {
     uint32_t has_q_norm, has_k_norm, k_offset;
 } qk_both_params_t;
 typedef struct { uint32_t head_dim, kv_dim, kv_mul, pos, layer_offset; float scale; } gqa_params_t;
+
+typedef struct { uint32_t M, B, nblocks, y_stride, y_offset, add_res; } mm_sg_params_t;
+typedef struct { uint32_t B, n_embd; } emb_batch_params_t;
+typedef struct { uint32_t n; float eps; } rms_params_t;
+typedef struct {
+    uint32_t n_q_heads, n_kv_heads, head_dim, pos0, q_dim, kv_dim;
+    float theta, eps;
+    uint32_t has_q_norm, has_k_norm, k_base_offset;
+} qk_batch_params_t;
+typedef struct { uint32_t head_dim, q_dim, kv_dim, kv_mul, pos0, layer_offset; float scale; } gqa_batch_params_t;
 
 static id<MTLComputePipelineState> build_pso(id<MTLDevice> dev, id<MTLLibrary> lib, NSString *name)
 {
@@ -103,9 +127,18 @@ int ai_metal_model_init(ai_model_t *m, const char *shader_path)
         mm->pso_gqa               = build_pso(dev, lib, @"gqa_attention_kernel");
         mm->pso_argmax            = build_pso(dev, lib, @"argmax_f32_kernel");
 
+        mm->pso_embed_batch       = build_pso(dev, lib, @"embed_q8_0_batch_kernel");
+        mm->pso_rmsnorm_batch     = build_pso(dev, lib, @"rmsnorm_f32_batch_kernel");
+        mm->pso_matmul_sg         = build_pso(dev, lib, @"matmul_q8_0_f32_sg_kernel");
+        mm->pso_qk_both_batch     = build_pso(dev, lib, @"qk_norm_rope_both_batch_kernel");
+        mm->pso_gqa_batch         = build_pso(dev, lib, @"gqa_attention_batch_kernel");
+        mm->pso_silu_batch        = build_pso(dev, lib, @"silu_mul_batch_kernel");
+
         if (!mm->pso_embed || !mm->pso_matvec_rms_q8 || !mm->pso_matvec_q8_add ||
             !mm->pso_matvec_qkv_rms || !mm->pso_matvec_swiglu_rms ||
-            !mm->pso_qk_both || !mm->pso_gqa || !mm->pso_argmax) {
+            !mm->pso_qk_both || !mm->pso_gqa || !mm->pso_argmax ||
+            !mm->pso_embed_batch || !mm->pso_rmsnorm_batch || !mm->pso_matmul_sg ||
+            !mm->pso_qk_both_batch || !mm->pso_gqa_batch || !mm->pso_silu_batch) {
             m->metal = mm;
             ai_metal_model_free(m);
             return -1;
@@ -134,6 +167,14 @@ int ai_metal_model_init(ai_model_t *m, const char *shader_path)
         mm->k_cache    = alloc_shared(dev, kv_bytes);
         mm->v_cache    = alloc_shared(dev, kv_bytes);
 
+        mm->b_toks     = alloc_shared(dev, AI_METAL_MAX_BATCH * sizeof(int32_t));
+        mm->b_x        = alloc_shared(dev, (size_t)AI_METAL_MAX_BATCH * m->n_embd * sizeof(float));
+        mm->b_xn       = alloc_shared(dev, (size_t)AI_METAL_MAX_BATCH * m->n_embd * sizeof(float));
+        mm->b_q        = alloc_shared(dev, (size_t)AI_METAL_MAX_BATCH * m->q_dim * sizeof(float));
+        mm->b_attn_out = alloc_shared(dev, (size_t)AI_METAL_MAX_BATCH * m->q_dim * sizeof(float));
+        mm->b_gate     = alloc_shared(dev, (size_t)AI_METAL_MAX_BATCH * m->n_ff * sizeof(float));
+        mm->b_up       = alloc_shared(dev, (size_t)AI_METAL_MAX_BATCH * m->n_ff * sizeof(float));
+
         m->metal = mm;
         return 0;
     }
@@ -147,9 +188,13 @@ void ai_metal_model_free(ai_model_t *m)
         mm->pso_embed = nil; mm->pso_matvec_rms_q8 = nil; mm->pso_matvec_q8_add = nil;
         mm->pso_matvec_qkv_rms = nil; mm->pso_matvec_swiglu_rms = nil;
         mm->pso_qk_both = nil; mm->pso_gqa = nil; mm->pso_argmax = nil;
+        mm->pso_embed_batch = nil; mm->pso_rmsnorm_batch = nil; mm->pso_matmul_sg = nil;
+        mm->pso_qk_both_batch = nil; mm->pso_gqa_batch = nil; mm->pso_silu_batch = nil;
         mm->gguf_buf = nil;
         mm->x = nil; mm->q = nil; mm->attn_out = nil;
         mm->gate = nil; mm->logits = nil; mm->argmax_out = nil; mm->k_cache = nil; mm->v_cache = nil;
+        mm->b_toks = nil; mm->b_x = nil; mm->b_xn = nil; mm->b_q = nil;
+        mm->b_attn_out = nil; mm->b_gate = nil; mm->b_up = nil;
         mm->library = nil; mm->queue = nil; mm->device = nil;
         free(mm);
         m->metal = NULL;
@@ -184,6 +229,158 @@ static inline void enc_matvec_q8_add(id<MTLComputeCommandEncoder> enc, ai_metal_
     [enc dispatchThreadgroups:MTLSizeMake(num_tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
 }
 
+static inline void enc_matmul_sg(id<MTLComputeCommandEncoder> enc, ai_metal_model_t *mm,
+                                 id<MTLBuffer> Y, size_t w_off, id<MTLBuffer> X,
+                                 uint32_t M, uint32_t B, uint32_t nblocks,
+                                 uint32_t y_stride, uint32_t y_offset, uint32_t add_res)
+{
+    mm_sg_params_t p = { M, B, nblocks, y_stride, y_offset, add_res };
+    [enc setComputePipelineState:mm->pso_matmul_sg];
+    [enc setBuffer:Y offset:0 atIndex:0];
+    [enc setBuffer:mm->gguf_buf offset:w_off atIndex:1];
+    [enc setBuffer:X offset:0 atIndex:2];
+    [enc setBytes:&p length:sizeof(p) atIndex:3];
+    [enc dispatchThreadgroups:MTLSizeMake((M + 31) / 32, (B + 31) / 32, 1)
+        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+}
+
+const float *ai_metal_model_prefill(ai_model_t *m, const int32_t *tokens, size_t n_tokens, uint32_t pos0)
+{
+    if (!m->metal || n_tokens == 0 || pos0 + n_tokens > m->max_seq) return NULL;
+    if (n_tokens == 1) {
+        return ai_metal_model_forward(m, tokens[0], pos0);
+    }
+    ai_metal_model_t *mm = m->metal;
+    uint32_t nb_embd = m->n_embd / AI_QK8_0;
+    uint32_t nb_q    = m->q_dim / AI_QK8_0;
+    uint32_t nb_ff   = m->n_ff / AI_QK8_0;
+    uint32_t kv_mul  = m->n_heads / m->n_kv_heads;
+    float attn_scale = 1.0f / sqrtf((float)m->head_dim);
+
+    size_t done = 0;
+    while (done < n_tokens) {
+        uint32_t B = (uint32_t)(n_tokens - done);
+        if (B > AI_METAL_MAX_BATCH) B = AI_METAL_MAX_BATCH;
+        uint32_t cur_pos = pos0 + (uint32_t)done;
+        int is_last_chunk = (done + B == n_tokens);
+
+        memcpy([mm->b_toks contents], tokens + done, B * sizeof(int32_t));
+
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = [mm->queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+
+            /* 1. Batched embedding lookup */
+            emb_batch_params_t ep = { B, m->n_embd };
+            [enc setComputePipelineState:mm->pso_embed_batch];
+            [enc setBuffer:mm->b_x offset:0 atIndex:0];
+            [enc setBuffer:mm->gguf_buf offset:m->off_tok_embd atIndex:1];
+            [enc setBuffer:mm->b_toks offset:0 atIndex:2];
+            [enc setBytes:&ep length:sizeof(ep) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake((m->n_embd + 255) / 256, B, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            /* 2. All 28 layers batched with 32x32 simdgroup_float8x8 Q8_0 GEMM */
+            for (uint32_t l = 0; l < m->n_layers; l++) {
+                const ai_layer_t *L = &m->layers[l];
+                uint32_t layer_off = l * m->max_seq * m->kv_dim;
+                uint32_t kv_off = layer_off + cur_pos * m->kv_dim;
+
+                rms_params_t rp = { m->n_embd, m->rms_eps };
+                [enc setComputePipelineState:mm->pso_rmsnorm_batch];
+                [enc setBuffer:mm->b_xn offset:0 atIndex:0];
+                [enc setBuffer:mm->b_x offset:0 atIndex:1];
+                [enc setBuffer:mm->gguf_buf offset:L->off_attn_norm atIndex:2];
+                [enc setBytes:&rp length:sizeof(rp) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                enc_matmul_sg(enc, mm, mm->b_q,     L->off_wq, mm->b_xn, m->q_dim,  B, nb_embd, m->q_dim,  0,      0);
+                enc_matmul_sg(enc, mm, mm->k_cache, L->off_wk, mm->b_xn, m->kv_dim, B, nb_embd, m->kv_dim, kv_off, 0);
+                enc_matmul_sg(enc, mm, mm->v_cache, L->off_wv, mm->b_xn, m->kv_dim, B, nb_embd, m->kv_dim, kv_off, 0);
+
+                qk_batch_params_t qkp = {
+                    m->n_heads, m->n_kv_heads, m->head_dim, cur_pos, m->q_dim, m->kv_dim,
+                    m->rope_theta, m->rms_eps,
+                    L->attn_q_norm ? 1u : 0u, L->attn_k_norm ? 1u : 0u, kv_off
+                };
+                [enc setComputePipelineState:mm->pso_qk_both_batch];
+                [enc setBuffer:mm->b_q offset:0 atIndex:0];
+                [enc setBuffer:mm->k_cache offset:0 atIndex:1];
+                [enc setBuffer:mm->gguf_buf offset:L->off_q_norm atIndex:2];
+                [enc setBuffer:mm->gguf_buf offset:L->off_k_norm atIndex:3];
+                [enc setBytes:&qkp length:sizeof(qkp) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(m->n_heads + m->n_kv_heads, B, 1)
+                    threadsPerThreadgroup:MTLSizeMake(m->head_dim, 1, 1)];
+
+                gqa_batch_params_t gp = { m->head_dim, m->q_dim, m->kv_dim, kv_mul, cur_pos, layer_off, attn_scale };
+                [enc setComputePipelineState:mm->pso_gqa_batch];
+                [enc setBuffer:mm->b_attn_out offset:0 atIndex:0];
+                [enc setBuffer:mm->b_q offset:0 atIndex:1];
+                [enc setBuffer:mm->k_cache offset:0 atIndex:2];
+                [enc setBuffer:mm->v_cache offset:0 atIndex:3];
+                [enc setBytes:&gp length:sizeof(gp) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(m->n_heads, B, 1)
+                    threadsPerThreadgroup:MTLSizeMake(m->head_dim, 1, 1)];
+
+                enc_matmul_sg(enc, mm, mm->b_x, L->off_wo, mm->b_attn_out, m->n_embd, B, nb_q, m->n_embd, 0, 1);
+
+                [enc setComputePipelineState:mm->pso_rmsnorm_batch];
+                [enc setBuffer:mm->b_xn offset:0 atIndex:0];
+                [enc setBuffer:mm->b_x offset:0 atIndex:1];
+                [enc setBuffer:mm->gguf_buf offset:L->off_ffn_norm atIndex:2];
+                [enc setBytes:&rp length:sizeof(rp) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                enc_matmul_sg(enc, mm, mm->b_gate, L->off_wgate, mm->b_xn, m->n_ff, B, nb_embd, m->n_ff, 0, 0);
+                enc_matmul_sg(enc, mm, mm->b_up,   L->off_wup,   mm->b_xn, m->n_ff, B, nb_embd, m->n_ff, 0, 0);
+
+                uint32_t total_ff = B * m->n_ff;
+                [enc setComputePipelineState:mm->pso_silu_batch];
+                [enc setBuffer:mm->b_gate offset:0 atIndex:0];
+                [enc setBuffer:mm->b_up offset:0 atIndex:1];
+                [enc setBytes:&total_ff length:sizeof(total_ff) atIndex:2];
+                [enc dispatchThreadgroups:MTLSizeMake((total_ff + 255) / 256, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                enc_matmul_sg(enc, mm, mm->b_x, L->off_wdown, mm->b_gate, m->n_embd, B, nb_ff, m->n_embd, 0, 1);
+            }
+
+            /* 3. Compute LM head + argmax ONLY on the very last prompt token! */
+            if (is_last_chunk) {
+                size_t last_x_off = (size_t)(B - 1) * m->n_embd * sizeof(float);
+                mv_rms_params_t lp = { m->vocab_size, nb_embd, m->rms_eps };
+                [enc setComputePipelineState:mm->pso_matvec_rms_q8];
+                [enc setBuffer:mm->logits offset:0 atIndex:0];
+                [enc setBuffer:mm->gguf_buf offset:m->off_lm_head atIndex:1];
+                [enc setBuffer:mm->b_x offset:last_x_off atIndex:2];
+                [enc setBuffer:mm->gguf_buf offset:m->off_output_norm atIndex:3];
+                [enc setBytes:&lp length:sizeof(lp) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake((m->vocab_size + 15) / 16, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                uint32_t vocab = m->vocab_size;
+                [enc setComputePipelineState:mm->pso_argmax];
+                [enc setBuffer:mm->argmax_out offset:0 atIndex:0];
+                [enc setBuffer:mm->logits offset:0 atIndex:1];
+                [enc setBytes:&vocab length:sizeof(vocab) atIndex:2];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if ([cb status] != MTLCommandBufferStatusCompleted) {
+                fprintf(stderr, "metal_model: prefill command buffer failed\n");
+                return NULL;
+            }
+            mm->last_gpu_sec = [cb GPUEndTime] - [cb GPUStartTime];
+        }
+        done += B;
+    }
+
+    return (const float *)[mm->logits contents];
+}
+
 const float *ai_metal_model_forward(ai_model_t *m, int32_t token_id, uint32_t pos)
 {
     if (!m->metal || pos >= m->max_seq) return NULL;
@@ -206,13 +403,11 @@ const float *ai_metal_model_forward(ai_model_t *m, int32_t token_id, uint32_t po
         [enc dispatchThreadgroups:MTLSizeMake((m->n_embd + 255) / 256, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-        /* ONLY 6 fused dispatches/layer — ZERO separate rmsnorm, quantize, kv_copy, silu, or add! */
         for (uint32_t l = 0; l < m->n_layers; l++) {
             const ai_layer_t *L = &m->layers[l];
             uint32_t layer_off = l * m->max_seq * m->kv_dim;
             uint32_t kv_dst_off = layer_off + pos * m->kv_dim;
 
-            /* (1) Fused Attn RMSNorm (in SRAM) + Q + K + V */
             qkv_rms_params_t qkvp = { m->q_dim, m->kv_dim, nb_embd, kv_dst_off, m->rms_eps };
             uint32_t qkv_rows = m->q_dim + 2 * m->kv_dim;
             [enc setComputePipelineState:mm->pso_matvec_qkv_rms];
@@ -228,7 +423,6 @@ const float *ai_metal_model_forward(ai_model_t *m, int32_t token_id, uint32_t po
             [enc dispatchThreadgroups:MTLSizeMake((qkv_rows + 15) / 16, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-            /* (2) Fused Q + K norm + NeoX RoPE */
             qk_both_params_t qkp = {
                 m->n_heads, m->n_kv_heads, m->head_dim, pos,
                 m->rope_theta, m->rms_eps,
@@ -243,7 +437,6 @@ const float *ai_metal_model_forward(ai_model_t *m, int32_t token_id, uint32_t po
             [enc dispatchThreadgroups:MTLSizeMake(m->n_heads + m->n_kv_heads, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(m->head_dim, 1, 1)];
 
-            /* (3) Online FlashAttention GQA */
             gqa_params_t gp = { m->head_dim, m->kv_dim, kv_mul, pos, layer_off, attn_scale };
             [enc setComputePipelineState:mm->pso_gqa];
             [enc setBuffer:mm->attn_out offset:0 atIndex:0];
@@ -254,10 +447,8 @@ const float *ai_metal_model_forward(ai_model_t *m, int32_t token_id, uint32_t po
             [enc dispatchThreadgroups:MTLSizeMake(m->n_heads, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(m->head_dim, 1, 1)];
 
-            /* (4) Fused Wo + residual add */
             enc_matvec_q8_add(enc, mm, mm->x, L->off_wo, mm->attn_out, m->n_embd, nb_q);
 
-            /* (5) Fused FFN RMSNorm (in SRAM) + gate + up + SwiGLU */
             mv_rms_params_t fp = { m->n_ff, nb_embd, m->rms_eps };
             [enc setComputePipelineState:mm->pso_matvec_swiglu_rms];
             [enc setBuffer:mm->gate offset:0 atIndex:0];
@@ -269,11 +460,9 @@ const float *ai_metal_model_forward(ai_model_t *m, int32_t token_id, uint32_t po
             [enc dispatchThreadgroups:MTLSizeMake((m->n_ff + 7) / 8, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-            /* (6) Fused Wdown + residual add */
             enc_matvec_q8_add(enc, mm, mm->x, L->off_wdown, mm->gate, m->n_embd, nb_ff);
         }
 
-        /* Fused final RMSNorm (in SRAM) + LM Head */
         mv_rms_params_t lp = { m->vocab_size, nb_embd, m->rms_eps };
         [enc setComputePipelineState:mm->pso_matvec_rms_q8];
         [enc setBuffer:mm->logits offset:0 atIndex:0];

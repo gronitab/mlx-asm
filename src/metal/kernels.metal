@@ -656,6 +656,319 @@ kernel void argmax_f32_kernel(
     }
 }
 
+/* ==================== Batched Prompt Prefill (simdgroup_float8x8 GEMM) ==================== */
+
+struct mm_sg_params {
+    uint M;          /* output rows */
+    uint B;          /* batch tokens */
+    uint nblocks;    /* K / 32 */
+    uint y_stride;   /* stride between tokens in Y (in floats) */
+    uint y_offset;   /* base float offset in Y (for k_cache / v_cache) */
+    uint add_res;    /* 1 to accumulate into Y, 0 to overwrite */
+};
+
+/*
+ * 32x32 hardware simdgroup_float8x8 Q8_0 x F32 GEMM.
+ * Grid: (ceil(M/32), ceil(B/32), 1), Threadgroup: (128, 1, 1) = 4 simdgroups.
+ * Streams each 34-byte Q8_0 weight block ONCE across up to 32 prompt tokens!
+ */
+kernel void matmul_q8_0_f32_sg_kernel(
+    device float *Y                      [[buffer(0)]],
+    device const block_q8_0 *W           [[buffer(1)]],
+    device const float *X                [[buffer(2)]],
+    constant mm_sg_params &p             [[buffer(3)]],
+    uint2 tg_id                          [[threadgroup_position_in_grid]],
+    uint tid                             [[thread_index_in_threadgroup]],
+    uint sg_id                           [[simdgroup_index_in_threadgroup]])
+{
+    uint r0 = tg_id.x * 32;
+    uint t0 = tg_id.y * 32;
+    uint K  = p.nblocks * 32;
+
+    threadgroup float sW[32][32];
+    threadgroup float sX[32][32];
+
+    simdgroup_float8x8 acc[4];
+    #pragma unroll
+    for (int i = 0; i < 4; i++) {
+        acc[i] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+
+    uint r_loc = tid >> 2;         /* 0..31 */
+    uint q_loc = tid & 3u;         /* 0..3 (8 elements per thread) */
+    uint k_off = q_loc * 8;
+
+    for (uint b = 0; b < p.nblocks; b++) {
+        /* Cooperatively dequantize 32x32 tile of W */
+        if (r0 + r_loc < p.M) {
+            device const block_q8_0 &blk = W[(size_t)(r0 + r_loc) * p.nblocks + b];
+            float d = float(blk.d);
+            device const short *qs = (device const short *)(blk.qs + k_off);
+            char2 c0 = as_type<char2>(qs[0]);
+            char2 c1 = as_type<char2>(qs[1]);
+            char2 c2 = as_type<char2>(qs[2]);
+            char2 c3 = as_type<char2>(qs[3]);
+            sW[r_loc][k_off + 0] = float(c0.x) * d;
+            sW[r_loc][k_off + 1] = float(c0.y) * d;
+            sW[r_loc][k_off + 2] = float(c1.x) * d;
+            sW[r_loc][k_off + 3] = float(c1.y) * d;
+            sW[r_loc][k_off + 4] = float(c2.x) * d;
+            sW[r_loc][k_off + 5] = float(c2.y) * d;
+            sW[r_loc][k_off + 6] = float(c3.x) * d;
+            sW[r_loc][k_off + 7] = float(c3.y) * d;
+        } else {
+            #pragma unroll
+            for (uint j = 0; j < 8; j++) sW[r_loc][k_off + j] = 0.0f;
+        }
+
+        /* Cooperatively load & transpose 32x32 tile of X: sX[k][t] = X[t0 + t, b*32 + k] */
+        if (t0 + r_loc < p.B) {
+            device const float *xp = X + (size_t)(t0 + r_loc) * K + b * 32 + k_off;
+            #pragma unroll
+            for (uint j = 0; j < 8; j++) sX[k_off + j][r_loc] = xp[j];
+        } else {
+            #pragma unroll
+            for (uint j = 0; j < 8; j++) sX[k_off + j][r_loc] = 0.0f;
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        /* 4 x (8x8) matrix multiply-accumulate along K=32 */
+        #pragma unroll
+        for (uint kk = 0; kk < 32; kk += 8) {
+            simdgroup_float8x8 a;
+            simdgroup_load(a, &sW[sg_id * 8][kk], 32);
+            #pragma unroll
+            for (uint tj = 0; tj < 4; tj++) {
+                simdgroup_float8x8 bmat;
+                simdgroup_load(bmat, &sX[kk][tj * 8], 32);
+                simdgroup_multiply_accumulate(acc[tj], a, bmat, acc[tj]);
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    /* Stage output tile into sW and scatter to Y */
+    #pragma unroll
+    for (uint tj = 0; tj < 4; tj++) {
+        simdgroup_store(acc[tj], &sW[sg_id * 8][tj * 8], 32);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (r0 + r_loc < p.M) {
+        for (uint j = 0; j < 8; j++) {
+            uint t_loc = k_off + j;
+            if (t0 + t_loc < p.B) {
+                float val = sW[r_loc][t_loc];
+                uint idx = p.y_offset + (t0 + t_loc) * p.y_stride + (r0 + r_loc);
+                if (p.add_res != 0u) Y[idx] += val;
+                else                 Y[idx]  = val;
+            }
+        }
+    }
+}
+
+struct embed_batch_params {
+    uint B;
+    uint n_embd;
+};
+
+kernel void embed_q8_0_batch_kernel(
+    device float *out                    [[buffer(0)]],
+    device const block_q8_0 *embd        [[buffer(1)]],
+    device const int *tokens             [[buffer(2)]],
+    constant embed_batch_params &p       [[buffer(3)]],
+    uint2 gid                            [[thread_position_in_grid]])
+{
+    uint d = gid.x;
+    uint t = gid.y;
+    if (d >= p.n_embd || t >= p.B) return;
+    uint nblocks = p.n_embd / 32;
+    uint b = d / 32;
+    uint j = d & 31;
+    uint tok = (uint)tokens[t];
+    device const block_q8_0 &blk = embd[(size_t)tok * nblocks + b];
+    out[(size_t)t * p.n_embd + d] = float(blk.qs[j]) * float(blk.d);
+}
+
+kernel void rmsnorm_f32_batch_kernel(
+    device float *out                    [[buffer(0)]],
+    device const float *x                [[buffer(1)]],
+    device const float *weight           [[buffer(2)]],
+    constant rmsnorm_params &p           [[buffer(3)]],
+    uint t                               [[threadgroup_position_in_grid]],
+    uint tid                             [[thread_index_in_threadgroup]],
+    uint sg_id                           [[simdgroup_index_in_threadgroup]],
+    uint lane                            [[thread_index_in_simdgroup]],
+    uint tg_size                         [[threads_per_threadgroup]])
+{
+    threadgroup float partial[32];
+    device const float *xt = x + (size_t)t * p.n;
+    device float *ot = out + (size_t)t * p.n;
+
+    float ss = 0.0f;
+    for (uint i = tid; i < p.n; i += tg_size) {
+        float v = xt[i];
+        ss = fma(v, v, ss);
+    }
+    ss = simd_sum(ss);
+    if (lane == 0) partial[sg_id] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg_id == 0) {
+        uint n_sg = (tg_size + 31) / 32;
+        float total = simd_sum((lane < n_sg) ? partial[lane] : 0.0f);
+        if (lane == 0) partial[0] = rsqrt(total / float(p.n) + p.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float scale = partial[0];
+    for (uint i = tid; i < p.n; i += tg_size) {
+        ot[i] = xt[i] * scale * weight[i];
+    }
+}
+
+struct qk_batch_params {
+    uint n_q_heads;
+    uint n_kv_heads;
+    uint head_dim;
+    uint pos0;
+    uint q_dim;
+    uint kv_dim;
+    float theta;
+    float eps;
+    uint has_q_norm;
+    uint has_k_norm;
+    uint k_base_offset;
+};
+
+/* Grid: (n_q_heads + n_kv_heads, B, 1), TG: (head_dim, 1, 1) */
+kernel void qk_norm_rope_both_batch_kernel(
+    device float *q                      [[buffer(0)]],
+    device float *k_cache                [[buffer(1)]],
+    device const float *q_norm_w         [[buffer(2)]],
+    device const float *k_norm_w         [[buffer(3)]],
+    constant qk_batch_params &p          [[buffer(4)]],
+    uint2 tg_id                          [[threadgroup_position_in_grid]],
+    uint tid                             [[thread_index_in_threadgroup]],
+    uint sg_id                           [[simdgroup_index_in_threadgroup]],
+    uint lane                            [[thread_index_in_simdgroup]])
+{
+    threadgroup float partial[8];
+    threadgroup float hbuf[256];
+
+    uint h = tg_id.x;
+    uint b = tg_id.y;
+    uint pos = p.pos0 + b;
+    bool is_q = (h < p.n_q_heads);
+
+    device float *head = is_q
+        ? (q + (size_t)b * p.q_dim + (size_t)h * p.head_dim)
+        : (k_cache + p.k_base_offset + (size_t)b * p.kv_dim + (size_t)(h - p.n_q_heads) * p.head_dim);
+    device const float *nw = is_q ? q_norm_w : k_norm_w;
+    bool has_norm = is_q ? (p.has_q_norm != 0u) : (p.has_k_norm != 0u);
+
+    float val = head[tid];
+    if (has_norm) {
+        float ss = simd_sum(val * val);
+        if (lane == 0) partial[sg_id] = ss;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg_id == 0) {
+            uint n_sg = (p.head_dim + 31) / 32;
+            float tot = simd_sum((lane < n_sg) ? partial[lane] : 0.0f);
+            if (lane == 0) partial[0] = rsqrt(tot / float(p.head_dim) + p.eps);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        val = val * partial[0] * nw[tid];
+    }
+
+    hbuf[tid] = val;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint half_d = p.head_dim / 2;
+    if (tid < half_d) {
+        float freq = pow(p.theta, -2.0f * float(tid) / float(p.head_dim));
+        float ang = float(pos) * freq;
+        float c = cos(ang);
+        float s = sin(ang);
+        float v0 = hbuf[tid];
+        float v1 = hbuf[tid + half_d];
+        head[tid]          = v0 * c - v1 * s;
+        head[tid + half_d] = v0 * s + v1 * c;
+    }
+}
+
+struct gqa_batch_params {
+    uint head_dim;
+    uint q_dim;
+    uint kv_dim;
+    uint kv_mul;
+    uint pos0;
+    uint layer_offset;
+    float scale;
+};
+
+/* Grid: (n_heads, B, 1), TG: (head_dim, 1, 1) — causal online FlashAttention */
+kernel void gqa_attention_batch_kernel(
+    device float *attn_out               [[buffer(0)]],
+    device const float *q                [[buffer(1)]],
+    device const float *k_cache          [[buffer(2)]],
+    device const float *v_cache          [[buffer(3)]],
+    constant gqa_batch_params &p         [[buffer(4)]],
+    uint2 tg_id                          [[threadgroup_position_in_grid]],
+    uint tid                             [[thread_index_in_threadgroup]],
+    uint sg_id                           [[simdgroup_index_in_threadgroup]],
+    uint lane                            [[thread_index_in_simdgroup]])
+{
+    threadgroup float partial[8];
+    uint h = tg_id.x;
+    uint b = tg_id.y;
+    uint pos = p.pos0 + b;
+    uint kvh = h / p.kv_mul;
+    uint k_head_off = p.layer_offset + kvh * p.head_dim;
+
+    float qd = q[(size_t)b * p.q_dim + (size_t)h * p.head_dim + tid];
+    float m = -INFINITY;
+    float l = 0.0f;
+    float acc = 0.0f;
+    uint n_sg = (p.head_dim + 31) / 32;
+
+    for (uint t = 0; t <= pos; t++) {
+        uint idx = k_head_off + t * p.kv_dim + tid;
+        float dot = simd_sum(qd * k_cache[idx]);
+        if (lane == 0) partial[sg_id] = dot;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (sg_id == 0) {
+            float total = simd_sum((lane < n_sg) ? partial[lane] : 0.0f);
+            if (lane == 0) partial[0] = total * p.scale;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float score = partial[0];
+        float m_new = max(m, score);
+        float alpha = exp(m - m_new);
+        float w = exp(score - m_new);
+        l = l * alpha + w;
+        acc = acc * alpha + w * v_cache[idx];
+        m = m_new;
+    }
+
+    attn_out[(size_t)b * p.q_dim + (size_t)h * p.head_dim + tid] = acc / l;
+}
+
+kernel void silu_mul_batch_kernel(
+    device float *gate                   [[buffer(0)]],
+    device const float *up               [[buffer(1)]],
+    constant uint &total                 [[buffer(2)]],
+    uint tid                             [[thread_position_in_grid]])
+{
+    if (tid >= total) return;
+    float g = gate[tid];
+    gate[tid] = (g / (1.0f + exp(-g))) * up[tid];
+}
+
 struct gqa_params {
     uint head_dim;
     uint kv_dim;

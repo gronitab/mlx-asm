@@ -21,6 +21,7 @@ typedef enum {
     JOB_NONE = 0,
     JOB_F32 = 1,
     JOB_Q8_MULTI = 2,
+    JOB_Q8_B4 = 3,
 } job_kind_t;
 
 typedef struct {
@@ -47,12 +48,13 @@ typedef struct {
     size_t f32_rows;
     size_t f32_cols;
 
-    /* JOB_Q8_MULTI */
+    /* JOB_Q8_MULTI / JOB_Q8_B4 */
     ai_q8_proj_t projs[4];
     int n_projs;
     const ai_block_q8_0 *q8_x;
     size_t q8_nblocks;
     size_t q8_total_rows;
+    size_t q8_y_stride;
 } thread_pool_t;
 
 static thread_pool_t g_pool = {
@@ -98,6 +100,17 @@ static void execute_slice(int tid)
             }
             offset = p_end;
         }
+    } else if (g_pool.kind == JOB_Q8_B4) {
+        size_t rows = g_pool.projs[0].rows;
+        size_t chunks = (rows + 3) / 4;
+        size_t per = (chunks + (size_t)nt - 1) / (size_t)nt;
+        size_t start = (size_t)tid * per * 4;
+        if (start >= rows) return;
+        size_t end = start + per * 4;
+        if (end > rows) end = rows;
+        ai_matmul_q8_0_b4(g_pool.projs[0].y + start,
+                          g_pool.projs[0].W + start * g_pool.q8_nblocks,
+                          g_pool.q8_x, end - start, g_pool.q8_nblocks, g_pool.q8_y_stride);
     }
 }
 
@@ -223,4 +236,20 @@ void ai_matvec_q8_0_mt(float *y, const ai_block_q8_0 *W, const ai_block_q8_0 *x,
 {
     ai_q8_proj_t p = { y, W, rows };
     ai_matvec_q8_0_multi_mt(&p, 1, x, nblocks, nthreads);
+}
+
+void ai_matmul_q8_0_b4_mt(float *Y, const ai_block_q8_0 *W, const ai_block_q8_0 *X,
+                          size_t rows, size_t nblocks, size_t y_stride, int nthreads)
+{
+    if (nthreads <= 1 || rows < 64) {
+        ai_matmul_q8_0_b4(Y, W, X, rows, nblocks, y_stride);
+        return;
+    }
+    if (nthreads > AI_MAX_THREADS) nthreads = AI_MAX_THREADS;
+    g_pool.kind = JOB_Q8_B4;
+    g_pool.projs[0] = (ai_q8_proj_t){ Y, W, rows };
+    g_pool.q8_x = X;
+    g_pool.q8_nblocks = nblocks;
+    g_pool.q8_y_stride = y_stride;
+    pool_run(nthreads);
 }

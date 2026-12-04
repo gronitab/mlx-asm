@@ -74,12 +74,18 @@ void ai_model_reset_kv(ai_model_t *m);
 const float *ai_model_forward(ai_model_t *m, int32_t token_id, uint32_t pos,
                               ai_backend_t backend, int nthreads);
 
+/* Batched prompt prefill: processes tokens[0..n_tokens-1] starting at pos0,
+   populating KV cache and returning logits ONLY for the final token. */
+const float *ai_model_prefill(ai_model_t *m, const int32_t *tokens, size_t n_tokens,
+                              uint32_t pos0, ai_backend_t backend, int nthreads);
+
 int32_t ai_argmax(const float *logits, uint32_t n);
 
 #ifdef AI_HAS_METAL
 int ai_metal_model_init(ai_model_t *m, const char *shader_path);
 void ai_metal_model_free(ai_model_t *m);
 const float *ai_metal_model_forward(ai_model_t *m, int32_t token_id, uint32_t pos);
+const float *ai_metal_model_prefill(ai_model_t *m, const int32_t *tokens, size_t n_tokens, uint32_t pos0);
 const char *ai_metal_model_device_name(const ai_model_t *m);
 double ai_metal_model_last_gpu_sec(const ai_model_t *m);
 int32_t ai_metal_model_last_argmax(const ai_model_t *m);

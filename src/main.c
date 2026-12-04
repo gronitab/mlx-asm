@@ -41,13 +41,10 @@ static int run_once(ai_model_t *m, const ai_tokenizer_t *tok,
     res->n_gen = 0;
     res->max_logit_diff = 0.0f;
 
-    /* Prefill prompt tokens */
+    /* Batched prefill of prompt tokens (skips LM head on all non-final prompt tokens) */
     double t0 = now_sec();
-    const float *logits = NULL;
-    for (size_t i = 0; i < n_prompt; i++) {
-        logits = ai_model_forward(m, prompt_ids[i], (uint32_t)i, backend, threads);
-        if (!logits) return -1;
-    }
+    const float *logits = ai_model_prefill(m, prompt_ids, n_prompt, 0, backend, threads);
+    if (!logits) return -1;
     double t_prefill = now_sec() - t0;
     res->prefill_tps = (double)n_prompt / (t_prefill > 0 ? t_prefill : 1e-9);
 

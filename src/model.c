@@ -361,6 +361,224 @@ const float *ai_model_forward(ai_model_t *m, int32_t token_id, uint32_t pos,
     return m->logits;
 }
 
+/* Forward pass for 1 token skipping the LM head (used for non-final prompt tokens) */
+static void forward_no_logits(ai_model_t *m, int32_t token_id, uint32_t pos,
+                              ai_backend_t backend, int nthreads)
+{
+    size_t nb_embd = m->n_embd / AI_QK8_0;
+    size_t nb_q    = m->q_dim / AI_QK8_0;
+    size_t nb_ff   = m->n_ff / AI_QK8_0;
+
+    dequant_row_q8_0(m->x, m->tok_embd + (size_t)token_id * nb_embd, nb_embd);
+
+    uint32_t kv_mul = m->n_heads / m->n_kv_heads;
+    float attn_scale = 1.0f / sqrtf((float)m->head_dim);
+
+    for (uint32_t l = 0; l < m->n_layers; l++) {
+        const ai_layer_t *L = &m->layers[l];
+        size_t layer_off = (size_t)l * m->max_seq * m->kv_dim;
+        float *kc_pos = m->k_cache + layer_off + (size_t)pos * m->kv_dim;
+        float *vc_pos = m->v_cache + layer_off + (size_t)pos * m->kv_dim;
+
+        run_rmsnorm(m->xn, m->x, L->attn_norm, m->n_embd, m->rms_eps, backend);
+        ai_quantize_q8_0(m->xn, m->xq8, m->n_embd);
+
+        ai_q8_proj_t qkv[3] = {
+            { m->q,   L->wq, m->q_dim  },
+            { kc_pos, L->wk, m->kv_dim },
+            { vc_pos, L->wv, m->kv_dim },
+        };
+        run_matvec_q8_multi(qkv, 3, m->xq8, nb_embd, backend, nthreads);
+
+        if (L->attn_q_norm) {
+            for (uint32_t h = 0; h < m->n_heads; h++) {
+                float *qh = m->q + (size_t)h * m->head_dim;
+                run_rmsnorm(qh, qh, L->attn_q_norm, m->head_dim, m->rms_eps, backend);
+            }
+        }
+        if (L->attn_k_norm) {
+            for (uint32_t h = 0; h < m->n_kv_heads; h++) {
+                float *kh = kc_pos + (size_t)h * m->head_dim;
+                run_rmsnorm(kh, kh, L->attn_k_norm, m->head_dim, m->rms_eps, backend);
+            }
+        }
+
+        rope_neox_f32(m->q, m->n_heads, m->head_dim, pos, m->rope_theta);
+        rope_neox_f32(kc_pos, m->n_kv_heads, m->head_dim, pos, m->rope_theta);
+
+        for (uint32_t h = 0; h < m->n_heads; h++) {
+            uint32_t kvh = h / kv_mul;
+            const float *qh = m->q + (size_t)h * m->head_dim;
+            float *oh = m->attn_out + (size_t)h * m->head_dim;
+            for (uint32_t t = 0; t <= pos; t++) {
+                const float *kt = m->k_cache + layer_off + (size_t)t * m->kv_dim + (size_t)kvh * m->head_dim;
+                m->scores[t] = run_dot(qh, kt, m->head_dim, backend) * attn_scale;
+            }
+            softmax_f32(m->scores, pos + 1);
+            memset(oh, 0, m->head_dim * sizeof(float));
+            for (uint32_t t = 0; t <= pos; t++) {
+                float a = m->scores[t];
+                const float *vt = m->v_cache + layer_off + (size_t)t * m->kv_dim + (size_t)kvh * m->head_dim;
+                for (uint32_t d = 0; d < m->head_dim; d++) oh[d] += a * vt[d];
+            }
+        }
+
+        ai_quantize_q8_0(m->attn_out, m->xq8, m->q_dim);
+        run_matvec_q8(m->tmp, L->wo, m->xq8, m->n_embd, nb_q, backend, nthreads);
+        for (uint32_t i = 0; i < m->n_embd; i++) m->x[i] += m->tmp[i];
+
+        run_rmsnorm(m->xn, m->x, L->ffn_norm, m->n_embd, m->rms_eps, backend);
+        ai_quantize_q8_0(m->xn, m->xq8, m->n_embd);
+
+        ai_q8_proj_t gu[2] = {
+            { m->gate, L->wgate, m->n_ff },
+            { m->up,   L->wup,   m->n_ff },
+        };
+        run_matvec_q8_multi(gu, 2, m->xq8, nb_embd, backend, nthreads);
+        silu_mul_f32(m->gate, m->up, m->n_ff);
+
+        ai_quantize_q8_0(m->gate, m->xq8, m->n_ff);
+        run_matvec_q8(m->tmp, L->wdown, m->xq8, m->n_embd, nb_ff, backend, nthreads);
+        for (uint32_t i = 0; i < m->n_embd; i++) m->x[i] += m->tmp[i];
+    }
+}
+
+/* 4-token batched CPU prefill step using ARM64 4-token SDOT assembly */
+static void prefill_b4_asm(ai_model_t *m, const int32_t *tokens, uint32_t pos0,
+                           int compute_last_logits, int nthreads)
+{
+    size_t nb_embd = m->n_embd / AI_QK8_0;
+    size_t nb_q    = m->q_dim / AI_QK8_0;
+    size_t nb_ff   = m->n_ff / AI_QK8_0;
+    uint32_t kv_mul = m->n_heads / m->n_kv_heads;
+    float attn_scale = 1.0f / sqrtf((float)m->head_dim);
+
+    uint32_t max_q8 = m->n_ff > m->q_dim ? m->n_ff : m->q_dim;
+    if (m->n_embd > max_q8) max_q8 = m->n_embd;
+
+    float *bx    = malloc(4 * (size_t)m->n_embd * sizeof(float));
+    float *bxn   = malloc(4 * (size_t)m->n_embd * sizeof(float));
+    float *bq    = malloc(4 * (size_t)m->q_dim  * sizeof(float));
+    float *bao   = malloc(4 * (size_t)m->q_dim  * sizeof(float));
+    float *bgate = malloc(4 * (size_t)m->n_ff   * sizeof(float));
+    float *bup   = malloc(4 * (size_t)m->n_ff   * sizeof(float));
+    float *btmp  = malloc(4 * (size_t)m->n_embd * sizeof(float));
+    ai_block_q8_0 *bxq = malloc(4 * (size_t)(max_q8 / AI_QK8_0) * sizeof(ai_block_q8_0));
+
+    for (int t = 0; t < 4; t++) {
+        dequant_row_q8_0(bx + (size_t)t * m->n_embd,
+                         m->tok_embd + (size_t)tokens[t] * nb_embd, nb_embd);
+    }
+
+    for (uint32_t l = 0; l < m->n_layers; l++) {
+        const ai_layer_t *L = &m->layers[l];
+        size_t layer_off = (size_t)l * m->max_seq * m->kv_dim;
+        float *kc_base = m->k_cache + layer_off + (size_t)pos0 * m->kv_dim;
+        float *vc_base = m->v_cache + layer_off + (size_t)pos0 * m->kv_dim;
+
+        for (int t = 0; t < 4; t++) {
+            ai_rmsnorm_f32(bxn + (size_t)t * m->n_embd, bx + (size_t)t * m->n_embd,
+                           L->attn_norm, m->n_embd, m->rms_eps);
+            ai_quantize_q8_0(bxn + (size_t)t * m->n_embd, bxq + (size_t)t * nb_embd, m->n_embd);
+        }
+
+        /* Each weight matrix read ONCE across all 4 tokens! */
+        ai_matmul_q8_0_b4_mt(bq,      L->wq, bxq, m->q_dim,  nb_embd, m->q_dim,  nthreads);
+        ai_matmul_q8_0_b4_mt(kc_base, L->wk, bxq, m->kv_dim, nb_embd, m->kv_dim, nthreads);
+        ai_matmul_q8_0_b4_mt(vc_base, L->wv, bxq, m->kv_dim, nb_embd, m->kv_dim, nthreads);
+
+        for (int t = 0; t < 4; t++) {
+            uint32_t pos = pos0 + (uint32_t)t;
+            float *qt = bq + (size_t)t * m->q_dim;
+            float *kt = kc_base + (size_t)t * m->kv_dim;
+            if (L->attn_q_norm) {
+                for (uint32_t h = 0; h < m->n_heads; h++) {
+                    ai_rmsnorm_f32(qt + h * m->head_dim, qt + h * m->head_dim,
+                                   L->attn_q_norm, m->head_dim, m->rms_eps);
+                }
+            }
+            if (L->attn_k_norm) {
+                for (uint32_t h = 0; h < m->n_kv_heads; h++) {
+                    ai_rmsnorm_f32(kt + h * m->head_dim, kt + h * m->head_dim,
+                                   L->attn_k_norm, m->head_dim, m->rms_eps);
+                }
+            }
+            rope_neox_f32(qt, m->n_heads, m->head_dim, pos, m->rope_theta);
+            rope_neox_f32(kt, m->n_kv_heads, m->head_dim, pos, m->rope_theta);
+
+            float *aot = bao + (size_t)t * m->q_dim;
+            for (uint32_t h = 0; h < m->n_heads; h++) {
+                uint32_t kvh = h / kv_mul;
+                const float *qh = qt + (size_t)h * m->head_dim;
+                float *oh = aot + (size_t)h * m->head_dim;
+                for (uint32_t s = 0; s <= pos; s++) {
+                    const float *ks = m->k_cache + layer_off + (size_t)s * m->kv_dim + (size_t)kvh * m->head_dim;
+                    m->scores[s] = ai_dot_f32(qh, ks, m->head_dim) * attn_scale;
+                }
+                softmax_f32(m->scores, pos + 1);
+                memset(oh, 0, m->head_dim * sizeof(float));
+                for (uint32_t s = 0; s <= pos; s++) {
+                    float a = m->scores[s];
+                    const float *vs = m->v_cache + layer_off + (size_t)s * m->kv_dim + (size_t)kvh * m->head_dim;
+                    for (uint32_t d = 0; d < m->head_dim; d++) oh[d] += a * vs[d];
+                }
+            }
+            ai_quantize_q8_0(aot, bxq + (size_t)t * nb_q, m->q_dim);
+        }
+
+        ai_matmul_q8_0_b4_mt(btmp, L->wo, bxq, m->n_embd, nb_q, m->n_embd, nthreads);
+        for (size_t i = 0; i < 4 * (size_t)m->n_embd; i++) bx[i] += btmp[i];
+
+        for (int t = 0; t < 4; t++) {
+            ai_rmsnorm_f32(bxn + (size_t)t * m->n_embd, bx + (size_t)t * m->n_embd,
+                           L->ffn_norm, m->n_embd, m->rms_eps);
+            ai_quantize_q8_0(bxn + (size_t)t * m->n_embd, bxq + (size_t)t * nb_embd, m->n_embd);
+        }
+
+        ai_matmul_q8_0_b4_mt(bgate, L->wgate, bxq, m->n_ff, nb_embd, m->n_ff, nthreads);
+        ai_matmul_q8_0_b4_mt(bup,   L->wup,   bxq, m->n_ff, nb_embd, m->n_ff, nthreads);
+        silu_mul_f32(bgate, bup, 4 * m->n_ff);
+
+        for (int t = 0; t < 4; t++) {
+            ai_quantize_q8_0(bgate + (size_t)t * m->n_ff, bxq + (size_t)t * nb_ff, m->n_ff);
+        }
+        ai_matmul_q8_0_b4_mt(btmp, L->wdown, bxq, m->n_embd, nb_ff, m->n_embd, nthreads);
+        for (size_t i = 0; i < 4 * (size_t)m->n_embd; i++) bx[i] += btmp[i];
+    }
+
+    if (compute_last_logits) {
+        ai_rmsnorm_f32(m->xn, bx + 3 * (size_t)m->n_embd, m->output_norm, m->n_embd, m->rms_eps);
+        ai_quantize_q8_0(m->xn, m->xq8, m->n_embd);
+        run_matvec_q8(m->logits, m->lm_head, m->xq8, m->vocab_size, nb_embd, AI_BACKEND_ASM, nthreads);
+    }
+
+    free(bx); free(bxn); free(bq); free(bao); free(bgate); free(bup); free(btmp); free(bxq);
+}
+
+const float *ai_model_prefill(ai_model_t *m, const int32_t *tokens, size_t n_tokens,
+                              uint32_t pos0, ai_backend_t backend, int nthreads)
+{
+    if (n_tokens == 0 || pos0 + n_tokens > m->max_seq) return NULL;
+#ifdef AI_HAS_METAL
+    if (backend == AI_BACKEND_METAL) {
+        return ai_metal_model_prefill(m, tokens, n_tokens, pos0);
+    }
+#endif
+    size_t i = 0;
+    if (backend == AI_BACKEND_ASM) {
+        while (i + 4 <= n_tokens) {
+            int is_last = (i + 4 == n_tokens);
+            prefill_b4_asm(m, tokens + i, pos0 + (uint32_t)i, is_last, nthreads);
+            i += 4;
+            if (is_last) return m->logits;
+        }
+    }
+    for (; i + 1 < n_tokens; i++) {
+        forward_no_logits(m, tokens[i], pos0 + (uint32_t)i, backend, nthreads);
+    }
+    return ai_model_forward(m, tokens[n_tokens - 1], pos0 + (uint32_t)(n_tokens - 1), backend, nthreads);
+}
+
 int32_t ai_argmax(const float *logits, uint32_t n)
 {
     int32_t best = 0;
