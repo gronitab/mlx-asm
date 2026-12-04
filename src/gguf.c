@@ -88,7 +88,7 @@ int gguf_open(gguf_file_t *g, const char *path)
         return -1;
     }
     size_t fsize = (size_t)st.st_size;
-    void *base = mmap(NULL, fsize, PROT_READ, MAP_PRIVATE, fd, 0);
+    void *base = mmap(NULL, fsize, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
     close(fd);
     if (base == MAP_FAILED) {
         perror("mmap");
@@ -245,44 +245,4 @@ const gguf_tensor_t *gguf_find_tensor(const gguf_file_t *g, const char *name)
 const void *gguf_tensor_data(const gguf_file_t *g, const gguf_tensor_t *t)
 {
     return (const uint8_t *)g->mmap_base + g->data_offset + t->offset;
-}
-
-static inline float fp16_to_f32(uint16_t h)
-{
-    uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
-    uint32_t exp  = (h >> 10) & 0x1Fu;
-    uint32_t mant = h & 0x03FFu;
-    uint32_t bits;
-    if (exp == 0) {
-        if (mant == 0) {
-            bits = sign;
-        } else {
-            exp = 1;
-            while ((mant & 0x0400u) == 0) {
-                mant <<= 1;
-                exp--;
-            }
-            mant &= 0x03FFu;
-            bits = sign | ((exp + 127 - 15) << 23) | (mant << 13);
-        }
-    } else if (exp == 31) {
-        bits = sign | 0x7F800000u | (mant << 13);
-    } else {
-        bits = sign | ((exp + 127 - 15) << 23) | (mant << 13);
-    }
-    float f;
-    memcpy(&f, &bits, sizeof(f));
-    return f;
-}
-
-void gguf_repack_q8_0(ai_block_q8_0 *dst, const void *src_gguf_q8, size_t n_blocks)
-{
-    const uint8_t *p = (const uint8_t *)src_gguf_q8;
-    for (size_t i = 0; i < n_blocks; i++) {
-        uint16_t h;
-        memcpy(&h, p, 2);
-        dst[i].d = fp16_to_f32(h);
-        memcpy(dst[i].qs, p + 2, 32);
-        p += 34;
-    }
 }

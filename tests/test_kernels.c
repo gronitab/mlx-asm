@@ -157,19 +157,31 @@ static int test_metal_kernels(void)
         ai_metal_buf_free(bW); ai_metal_buf_free(bx); ai_metal_buf_free(by);
     }
 
-    /* 2. Metal matvec_q8_0 */
+    /* 2. Metal matvec_q8_0 (direct Q8_0 x F32!) */
     {
         size_t rows = 1024, cols = 1024, nb = cols / AI_QK8_0;
         float *Wf = alloc_random_f32(rows * cols, 701);
         float *xf = alloc_random_f32(cols, 702);
         ai_metal_buf *bW = ai_metal_buf_alloc(ctx, rows * nb * sizeof(ai_block_q8_0));
-        ai_metal_buf *bx = ai_metal_buf_alloc(ctx, nb * sizeof(ai_block_q8_0));
+        ai_metal_buf *bx = ai_metal_buf_alloc(ctx, cols * sizeof(float));
         ai_metal_buf *by = ai_metal_buf_alloc(ctx, rows * sizeof(float));
         ai_quantize_q8_0(Wf, ai_metal_buf_ptr(bW), rows * cols);
-        ai_quantize_q8_0(xf, ai_metal_buf_ptr(bx), cols);
+        memcpy(ai_metal_buf_ptr(bx), xf, cols * sizeof(float));
 
+        /* Double-precision reference for direct Q8_0 weights x F32 activations */
         float *ref = calloc(rows, sizeof(float));
-        ref_matvec_q8_0(ref, ai_metal_buf_ptr(bW), ai_metal_buf_ptr(bx), rows, nb);
+        const ai_block_q8_0 *Wq = ai_metal_buf_ptr(bW);
+        for (size_t r = 0; r < rows; r++) {
+            double acc = 0.0;
+            for (size_t b = 0; b < nb; b++) {
+                double d = (double)ai_fp16_to_f32(Wq[r * nb + b].d);
+                for (int i = 0; i < AI_QK8_0; i++) {
+                    acc += (double)Wq[r * nb + b].qs[i] * d * (double)xf[b * AI_QK8_0 + (size_t)i];
+                }
+            }
+            ref[r] = (float)acc;
+        }
+
         int rc = ai_metal_matvec_q8_0(ctx, by, bW, bx, rows, nb, NULL);
         float d = max_abs_diff(ref, ai_metal_buf_ptr(by), rows);
         int ok = (rc == 0) && (d <= 1e-3f * (float)(cols + 1));

@@ -13,16 +13,16 @@ BUILD := build
 
 ifeq ($(UNAME_M),x86_64)
   ARCH_DIR := src/x86_64
-  OPT_FLAGS := -O3 -std=c11 -mavx2 -mfma -ffast-math
+  OPT_FLAGS := -O3 -std=c11 -mavx2 -mfma -mf16c -ffast-math
   ASM_FLAGS :=
 else ifeq ($(UNAME_M),arm64)
   ARCH_DIR := src/aarch64
   OPT_FLAGS := -O3 -std=c11 -ffast-math -mcpu=native
-  ASM_FLAGS := -march=armv8.2-a+dotprod
+  ASM_FLAGS := -march=armv8.2-a+dotprod+fp16
 else ifeq ($(UNAME_M),aarch64)
   ARCH_DIR := src/aarch64
   OPT_FLAGS := -O3 -std=c11 -ffast-math -mcpu=native
-  ASM_FLAGS := -march=armv8.2-a+dotprod
+  ASM_FLAGS := -march=armv8.2-a+dotprod+fp16
 else
   $(error Unsupported architecture: $(UNAME_M))
 endif

@@ -57,7 +57,4 @@ void gguf_close(gguf_file_t *g);
 const gguf_tensor_t *gguf_find_tensor(const gguf_file_t *g, const char *name);
 const void *gguf_tensor_data(const gguf_file_t *g, const gguf_tensor_t *t);
 
-/* Convert GGUF's 34-byte Q8_0 blocks (fp16 d + int8[32]) to aligned 36-byte ai_block_q8_0 */
-void gguf_repack_q8_0(ai_block_q8_0 *dst, const void *src_gguf_q8, size_t n_blocks);
-
 #endif

@@ -22,6 +22,8 @@ typedef struct {
     double prefill_tps;
     double decode_tps;
     double decode_ms;
+    double gpu_decode_tps;
+    double gpu_decode_ms;
     int n_gen;
     float max_logit_diff;
     int token_matches;
@@ -63,7 +65,13 @@ static int run_once(ai_model_t *m, const ai_tokenizer_t *tok,
 
     /* Autoregressive greedy decode */
     double t_dec_start = now_sec();
-    int32_t next = ai_argmax(logits, m->vocab_size);
+    double gpu_dec_acc = 0.0;
+    int32_t next;
+#ifdef AI_HAS_METAL
+    next = (backend == AI_BACKEND_METAL) ? ai_metal_model_last_argmax(m) : ai_argmax(logits, m->vocab_size);
+#else
+    next = ai_argmax(logits, m->vocab_size);
+#endif
     char piece[256];
 
     for (int step = 0; step < max_new; step++) {
@@ -79,12 +87,25 @@ static int run_once(ai_model_t *m, const ai_tokenizer_t *tok,
         if (pos >= m->max_seq) break;
         logits = ai_model_forward(m, next, pos, backend, threads);
         if (!logits) return -1;
+#ifdef AI_HAS_METAL
+        if (backend == AI_BACKEND_METAL) {
+            gpu_dec_acc += ai_metal_model_last_gpu_sec(m);
+            next = ai_metal_model_last_argmax(m);
+        } else {
+            next = ai_argmax(logits, m->vocab_size);
+        }
+#else
         next = ai_argmax(logits, m->vocab_size);
+#endif
     }
     double t_dec = now_sec() - t_dec_start;
     int dec_steps = res->n_gen > 1 ? (res->n_gen - 1) : 1;
     res->decode_tps = (double)dec_steps / (t_dec > 0 ? t_dec : 1e-9);
     res->decode_ms  = (t_dec * 1e3) / (double)dec_steps;
+    if (gpu_dec_acc > 0.0) {
+        res->gpu_decode_tps = (double)dec_steps / gpu_dec_acc;
+        res->gpu_decode_ms  = (gpu_dec_acc * 1e3) / (double)dec_steps;
+    }
     if (stream) printf("\n");
     return 0;
 }
@@ -156,9 +177,9 @@ int main(int argc, char **argv)
     }
     double t_load = now_sec() - t_load0;
 
-    fprintf(stderr, "Loaded %s: arch=%s layers=%u dim=%u ff=%u heads=%u/%u vocab=%u (%.2fs, %.1f MB Q8_0)\n",
+    fprintf(stderr, "Loaded %s: arch=%s layers=%u dim=%u ff=%u heads=%u/%u vocab=%u (%.3fs, %.1f MB Q8_0 zero-copy)\n",
             model_path, g.arch, m.n_layers, m.n_embd, m.n_ff, m.n_heads, m.n_kv_heads, m.vocab_size,
-            t_load, (double)m.q8_arena_bytes / 1e6);
+            t_load, (double)m.total_q8_bytes / 1e6);
 
     char formatted[4096];
     if (raw) {
@@ -194,8 +215,12 @@ int main(int argc, char **argv)
         if (run_once(&m, &tok, prompt_ids, n_prompt, max_new, backend, threads, 1, NULL, NULL, &r) != 0) {
             return 1;
         }
-        fprintf(stderr, "\n[perf] prefill: %.1f tok/s | decode: %.1f tok/s (%.2f ms/tok, %d tokens)\n",
+        fprintf(stderr, "\n[perf] prefill: %.1f tok/s | decode: %.1f tok/s (%.2f ms/tok, %d tokens)",
                 r.prefill_tps, r.decode_tps, r.decode_ms, r.n_gen);
+        if (r.gpu_decode_tps > 0.0) {
+            fprintf(stderr, " | GPU active: %.1f tok/s (%.2f ms/tok)", r.gpu_decode_tps, r.gpu_decode_ms);
+        }
+        fprintf(stderr, "\n");
         free(r.gen_tokens);
     } else {
         float *ref_logits = malloc(m.vocab_size * sizeof(float));

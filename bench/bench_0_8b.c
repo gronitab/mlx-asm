@@ -192,7 +192,7 @@ int main(void)
     printf("\n\n");
 
     /* -------------------- Q8_0 -------------------- */
-    printf("[2] Q8_0 Quantized MatVec (1.125 B/weight) — Bandwidth in GB/s\n");
+    printf("[2] Q8_0 Quantized MatVec (1.0625 B/weight, native 34B GGUF) — Bandwidth in GB/s\n");
 #ifdef AI_HAS_METAL
     printf("%-12s %11s | %10s | %10s | %10s | %11s | %11s\n",
            "Layer", "Shape", "C scalar", "C -O3", "Asm 1T", "Asm MT", "Metal GPU");
@@ -217,15 +217,19 @@ int main(void)
 
         ai_block_q8_0 *W = malloc(rows * nb * sizeof(ai_block_q8_0));
         ai_block_q8_0 *x = malloc(nb * sizeof(ai_block_q8_0));
+        float *xf = malloc(cols * sizeof(float));
         float *y = malloc(rows * sizeof(float));
+        uint16_t d_w = ai_f32_to_fp16(0.01f);
+        uint16_t d_x = ai_f32_to_fp16(0.02f);
         for (size_t i = 0; i < rows * nb; i++) {
-            W[i].d = 0.01f;
+            W[i].d = d_w;
             for (int j = 0; j < AI_QK8_0; j++) W[i].qs[j] = (int8_t)((i + j) & 63);
         }
         for (size_t i = 0; i < nb; i++) {
-            x[i].d = 0.02f;
+            x[i].d = d_x;
             for (int j = 0; j < AI_QK8_0; j++) x[i].qs[j] = (int8_t)(j - 16);
         }
+        for (size_t i = 0; i < cols; i++) xf[i] = 0.25f;
 
         double t_c = bench_q8_cpu(c_matvec_q8_0, y, W, x, rows, nb, c_reps);
         double t_cvec = bench_q8_cpu(cvec_matvec_q8_0, y, W, x, rows, nb, reps);
@@ -244,10 +248,10 @@ int main(void)
         double t_gpu = 0.0;
         if (mctx) {
             ai_metal_buf *bW = ai_metal_buf_alloc(mctx, rows * nb * sizeof(ai_block_q8_0));
-            ai_metal_buf *bx = ai_metal_buf_alloc(mctx, nb * sizeof(ai_block_q8_0));
+            ai_metal_buf *bx = ai_metal_buf_alloc(mctx, cols * sizeof(float));
             ai_metal_buf *by = ai_metal_buf_alloc(mctx, rows * sizeof(float));
             memcpy(ai_metal_buf_ptr(bW), W, rows * nb * sizeof(ai_block_q8_0));
-            memcpy(ai_metal_buf_ptr(bx), x, nb * sizeof(ai_block_q8_0));
+            memcpy(ai_metal_buf_ptr(bx), xf, cols * sizeof(float));
             int gpu_reps = (rows > 10000) ? 10 : 60;
             ai_metal_bench_matvec_q8_0_batched(mctx, by, bW, bx, rows, nb, 2, NULL);
             double best_gpu = 1e30;
@@ -272,7 +276,7 @@ int main(void)
                bytes / t_c / 1e9, bytes / t_cvec / 1e9,
                bytes / t_asm1 / 1e9, bytes / t_asmmt / 1e9);
 #endif
-        free(W); free(x); free(y);
+        free(W); free(x); free(xf); free(y);
     }
 
     printf("\nEst. 0.8B Q8_0 linear-layer decode throughput (28L + LM head):\n");

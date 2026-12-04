@@ -86,7 +86,7 @@ ai_metal_ctx *ai_metal_init(const char *shader_path)
         ctx->queue = [dev newCommandQueue];
         ctx->library = lib;
         ctx->pso_matvec_f32 = make_pso(dev, lib, @"matvec_f32_kernel");
-        ctx->pso_matvec_q8_0 = make_pso(dev, lib, @"matvec_q8_0_kernel");
+        ctx->pso_matvec_q8_0 = make_pso(dev, lib, @"matvec_q8_0_f32_kernel");
         ctx->pso_rmsnorm_f32 = make_pso(dev, lib, @"rmsnorm_f32_kernel");
 
         const char *name = [[dev name] UTF8String];

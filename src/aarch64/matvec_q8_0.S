@@ -1,25 +1,23 @@
 #include "../asm_macros.h"
 
-.arch armv8.2-a+dotprod
+.arch armv8.2-a+dotprod+fp16
 
 /*
  * void ai_matvec_q8_0(float *y, const ai_block_q8_0 *W, const ai_block_q8_0 *x,
  *                     size_t rows, size_t nblocks)
  * x0 = y, x1 = W, x2 = x, x3 = rows, x4 = nblocks
  *
- * Block layout (36 bytes):
- *   offset 0:  float d
- *   offset 4:  int8_t qs[32]
+ * Native 34-byte GGUF Q8_0 block layout:
+ *   offset 0:  uint16_t d (IEEE fp16 scale)
+ *   offset 2:  int8_t qs[32]
  *
- * Apple M4 / ARM64 biased-pointer 2-block-unrolled SDOT matvec:
- * Keeps W+4 and x+4 pointers so ldp + ldur(-4) execute in parallel with zero
- * address-writeback dependency chains, with 2 independent float accumulators.
+ * Biased-pointer 2-block-unrolled SDOT+FP16 matvec (68 bytes/iter).
  */
 FUNC_START(ai_matvec_q8_0)
     cbz     x3, .Lq8_done
 
-    add     x1, x1, #4                  /* W_qs = &W[0].qs[0] */
-    add     x2, x2, #4                  /* x_qs = &x[0].qs[0] */
+    add     x1, x1, #2                  /* W_qs = &W[0].qs[0] */
+    add     x2, x2, #2                  /* x_qs = &x[0].qs[0] */
 
 .Lq8_row_loop:
     mov     x5, x2                      /* x_qs ptr */
@@ -31,8 +29,8 @@ FUNC_START(ai_matvec_q8_0)
     b.lo    .Lq8_blk1_check
 
 .Lq8_blk2_loop:
-    add     x7, x1, #36                 /* W block b+1 qs ptr */
-    add     x9, x5, #36                 /* x block b+1 qs ptr */
+    add     x7, x1, #34                 /* W block b+1 qs ptr */
+    add     x9, x5, #34                 /* x block b+1 qs ptr */
 
     ldp     q16, q17, [x1]              /* W[b].qs */
     ldp     q18, q19, [x5]              /* x[b].qs */
@@ -46,10 +44,15 @@ FUNC_START(ai_matvec_q8_0)
     sdot    v24.4s, v17.16b, v19.16b
     sdot    v25.4s, v21.16b, v23.16b
 
-    ldur    s26, [x1, #-4]              /* W[b].d */
-    ldur    s27, [x5, #-4]              /* x[b].d */
-    ldur    s28, [x7, #-4]              /* W[b+1].d */
-    ldur    s29, [x9, #-4]              /* x[b+1].d */
+    ldur    h26, [x1, #-2]              /* W[b].d (fp16) */
+    ldur    h27, [x5, #-2]              /* x[b].d (fp16) */
+    ldur    h28, [x7, #-2]              /* W[b+1].d (fp16) */
+    ldur    h29, [x9, #-2]              /* x[b+1].d (fp16) */
+
+    fcvt    s26, h26
+    fcvt    s27, h27
+    fcvt    s28, h28
+    fcvt    s29, h29
 
     addv    s24, v24.4s
     addv    s25, v25.4s
@@ -61,8 +64,8 @@ FUNC_START(ai_matvec_q8_0)
     fmadd   s0, s24, s26, s0
     fmadd   s1, s25, s28, s1
 
-    add     x1, x1, #72
-    add     x5, x5, #72
+    add     x1, x1, #68
+    add     x5, x5, #68
     sub     x6, x6, #2
     cmp     x6, #2
     b.hs    .Lq8_blk2_loop
@@ -79,12 +82,14 @@ FUNC_START(ai_matvec_q8_0)
     sdot    v24.4s, v17.16b, v19.16b
     addv    s24, v24.4s
     scvtf   s24, s24
-    ldur    s26, [x1, #-4]
-    ldur    s27, [x5, #-4]
+    ldur    h26, [x1, #-2]
+    ldur    h27, [x5, #-2]
+    fcvt    s26, h26
+    fcvt    s27, h27
     fmul    s26, s26, s27
     fmadd   s0, s24, s26, s0
-    add     x1, x1, #36
-    add     x5, x5, #36
+    add     x1, x1, #34
+    add     x5, x5, #34
     subs    x6, x6, #1
     b.ne    .Lq8_blk1_loop
 
