@@ -28,10 +28,12 @@ else
 endif
 
 METAL_OBJ :=
+METAL_MODEL_OBJ :=
 ifeq ($(UNAME_S),Darwin)
   CFLAGS += -DAI_HAS_METAL=1
   LDFLAGS += -framework Metal -framework Foundation
   METAL_OBJ := $(BUILD)/metal_backend.o
+  METAL_MODEL_OBJ := $(BUILD)/metal_model.o
 endif
 
 ASM_SRC := $(wildcard $(ARCH_DIR)/*.S)
@@ -41,11 +43,12 @@ REF_PLAIN_SRC := $(filter-out src/ref/opt_%,$(wildcard src/ref/*.c))
 ASM_OBJ := $(patsubst $(ARCH_DIR)/%.S,$(BUILD)/asm_%.o,$(ASM_SRC))
 REF_OPT_OBJ := $(patsubst src/ref/opt_%.c,$(BUILD)/ref_opt_%.o,$(REF_OPT_SRC))
 REF_PLAIN_OBJ := $(patsubst src/ref/%.c,$(BUILD)/ref_%.o,$(REF_PLAIN_SRC))
-OBJ := $(ASM_OBJ) $(REF_PLAIN_OBJ) $(REF_OPT_OBJ) $(METAL_OBJ)
+KERNEL_OBJ := $(ASM_OBJ) $(REF_PLAIN_OBJ) $(REF_OPT_OBJ) $(METAL_OBJ)
+MODEL_OBJ := $(BUILD)/gguf.o $(BUILD)/tokenizer.o $(BUILD)/model.o $(METAL_MODEL_OBJ)
 
 .PHONY: all test bench bench-0.8b clean
 
-all: $(BUILD)/test_dot $(BUILD)/test_kernels $(BUILD)/bench_dot $(BUILD)/bench_0_8b
+all: $(BUILD)/ai-run $(BUILD)/test_dot $(BUILD)/test_kernels $(BUILD)/bench_dot $(BUILD)/bench_0_8b
 
 $(BUILD):
 	mkdir -p $(BUILD)
@@ -62,16 +65,31 @@ $(BUILD)/ref_%.o: src/ref/%.c src/kernels.h | $(BUILD)
 $(BUILD)/metal_backend.o: src/metal/metal_backend.m src/kernels.h | $(BUILD)
 	$(CC) -O2 -fobjc-arc -DAI_HAS_METAL=1 -Isrc -c $< -o $@
 
-$(BUILD)/test_dot: tests/test_dot.c $(OBJ)
+$(BUILD)/metal_model.o: src/metal/metal_model.m src/model.h src/kernels.h | $(BUILD)
+	$(CC) -O2 -fobjc-arc -DAI_HAS_METAL=1 -Isrc -c $< -o $@
+
+$(BUILD)/gguf.o: src/gguf.c src/gguf.h src/kernels.h | $(BUILD)
+	$(CC) $(CFLAGS) -Isrc -c $< -o $@
+
+$(BUILD)/tokenizer.o: src/tokenizer.c src/tokenizer.h src/gguf.h | $(BUILD)
+	$(CC) $(CFLAGS) -Isrc -c $< -o $@
+
+$(BUILD)/model.o: src/model.c src/model.h src/gguf.h src/kernels.h | $(BUILD)
+	$(CC) $(CFLAGS) -Isrc -c $< -o $@
+
+$(BUILD)/ai-run: src/main.c $(KERNEL_OBJ) $(MODEL_OBJ)
+	$(CC) $(CFLAGS) -Isrc $^ $(LDFLAGS) -o $@
+
+$(BUILD)/test_dot: tests/test_dot.c $(KERNEL_OBJ)
 	$(CC) $(CFLAGS) $^ $(LDFLAGS) -o $@
 
-$(BUILD)/test_kernels: tests/test_kernels.c $(OBJ)
+$(BUILD)/test_kernels: tests/test_kernels.c $(KERNEL_OBJ)
 	$(CC) $(CFLAGS) $^ $(LDFLAGS) -o $@
 
-$(BUILD)/bench_dot: bench/bench_dot.c $(OBJ)
+$(BUILD)/bench_dot: bench/bench_dot.c $(KERNEL_OBJ)
 	$(CC) $(CFLAGS) $^ $(LDFLAGS) -o $@
 
-$(BUILD)/bench_0_8b: bench/bench_0_8b.c $(OBJ)
+$(BUILD)/bench_0_8b: bench/bench_0_8b.c $(KERNEL_OBJ)
 	$(CC) $(CFLAGS) $^ $(LDFLAGS) -o $@
 
 test: $(BUILD)/test_dot $(BUILD)/test_kernels

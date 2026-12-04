@@ -232,3 +232,193 @@ kernel void rmsnorm_f32_kernel(
         out[i] = x[i] * scale * weight[i];
     }
 }
+
+/* ==================== End-to-End Model Kernels ==================== */
+
+struct embed_params {
+    uint token_id;
+    uint n_embd;
+};
+
+kernel void embed_q8_0_kernel(
+    device float *out                    [[buffer(0)]],
+    device const block_q8_0 *embd        [[buffer(1)]],
+    constant embed_params &p             [[buffer(2)]],
+    uint tid                             [[thread_position_in_grid]])
+{
+    if (tid >= p.n_embd) return;
+    uint nblocks = p.n_embd / 32;
+    uint b = tid / 32;
+    uint j = tid & 31;
+    device const block_q8_0 &blk = embd[(size_t)p.token_id * nblocks + b];
+    device const char *qs = (device const char *)blk.qs;
+    out[tid] = float(qs[j]) * blk.d;
+}
+
+kernel void quantize_q8_0_kernel(
+    device block_q8_0 *dst               [[buffer(0)]],
+    device const float *src              [[buffer(1)]],
+    constant uint &nblocks               [[buffer(2)]],
+    uint tg_id                           [[threadgroup_position_in_grid]],
+    uint lane                            [[thread_index_in_simdgroup]])
+{
+    if (tg_id >= nblocks) return;
+    float v = src[tg_id * 32 + lane];
+    float amax = simd_max(fabs(v));
+    float d = amax / 127.0f;
+    float id = (d > 0.0f) ? (1.0f / d) : 0.0f;
+    int q = clamp(int(rint(v * id)), -127, 127);
+    if (lane == 0) {
+        dst[tg_id].d = d;
+    }
+    device char *qs = (device char *)dst[tg_id].qs;
+    qs[lane] = char(q);
+}
+
+struct qk_norm_rope_params {
+    uint head_dim;
+    uint pos;
+    float theta;
+    float eps;
+    uint has_norm;
+};
+
+/* One threadgroup per head, threads_per_threadgroup == head_dim (e.g. 128). */
+kernel void qk_norm_rope_kernel(
+    device float *vec                    [[buffer(0)]],
+    device const float *norm_w           [[buffer(1)]],
+    constant qk_norm_rope_params &p      [[buffer(2)]],
+    uint h                               [[threadgroup_position_in_grid]],
+    uint tid                             [[thread_index_in_threadgroup]],
+    uint sg_id                           [[simdgroup_index_in_threadgroup]],
+    uint lane                            [[thread_index_in_simdgroup]])
+{
+    threadgroup float partial[8];
+    threadgroup float hbuf[256];
+
+    device float *head = vec + (size_t)h * p.head_dim;
+    float val = head[tid];
+
+    if (p.has_norm != 0u) {
+        float ss = simd_sum(val * val);
+        if (lane == 0) partial[sg_id] = ss;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg_id == 0) {
+            uint n_sg = (p.head_dim + 31) / 32;
+            float tot = simd_sum((lane < n_sg) ? partial[lane] : 0.0f);
+            if (lane == 0) partial[0] = rsqrt(tot / float(p.head_dim) + p.eps);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        val = val * partial[0] * norm_w[tid];
+    }
+
+    hbuf[tid] = val;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint half_d = p.head_dim / 2;
+    if (tid < half_d) {
+        float freq = pow(p.theta, -2.0f * float(tid) / float(p.head_dim));
+        float ang = float(p.pos) * freq;
+        float c = cos(ang);
+        float s = sin(ang);
+        float v0 = hbuf[tid];
+        float v1 = hbuf[tid + half_d];
+        head[tid]          = v0 * c - v1 * s;
+        head[tid + half_d] = v0 * s + v1 * c;
+    }
+}
+
+struct kv_copy_params {
+    uint kv_dim;
+    uint dst_offset;
+};
+
+kernel void kv_copy_kernel(
+    device float *k_cache                [[buffer(0)]],
+    device float *v_cache                [[buffer(1)]],
+    device const float *k                [[buffer(2)]],
+    device const float *v                [[buffer(3)]],
+    constant kv_copy_params &p           [[buffer(4)]],
+    uint tid                             [[thread_position_in_grid]])
+{
+    if (tid >= p.kv_dim) return;
+    k_cache[p.dst_offset + tid] = k[tid];
+    v_cache[p.dst_offset + tid] = v[tid];
+}
+
+struct gqa_params {
+    uint head_dim;
+    uint kv_dim;
+    uint kv_mul;
+    uint pos;
+    uint layer_offset;
+    float scale;
+};
+
+/* One threadgroup per query head; threads_per_threadgroup == head_dim (128).
+   Uses online FlashAttention reduction across t = 0..pos (zero score buffer). */
+kernel void gqa_attention_kernel(
+    device float *attn_out               [[buffer(0)]],
+    device const float *q                [[buffer(1)]],
+    device const float *k_cache          [[buffer(2)]],
+    device const float *v_cache          [[buffer(3)]],
+    constant gqa_params &p               [[buffer(4)]],
+    uint h                               [[threadgroup_position_in_grid]],
+    uint tid                             [[thread_index_in_threadgroup]],
+    uint sg_id                           [[simdgroup_index_in_threadgroup]],
+    uint lane                            [[thread_index_in_simdgroup]])
+{
+    threadgroup float partial[8];
+    uint kvh = h / p.kv_mul;
+    uint k_head_off = p.layer_offset + kvh * p.head_dim;
+
+    float qd = q[(size_t)h * p.head_dim + tid];
+    float m = -INFINITY;
+    float l = 0.0f;
+    float acc = 0.0f;
+    uint n_sg = (p.head_dim + 31) / 32;
+
+    for (uint t = 0; t <= p.pos; t++) {
+        uint idx = k_head_off + t * p.kv_dim + tid;
+        float dot = simd_sum(qd * k_cache[idx]);
+        if (lane == 0) partial[sg_id] = dot;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (sg_id == 0) {
+            float total = simd_sum((lane < n_sg) ? partial[lane] : 0.0f);
+            if (lane == 0) partial[0] = total * p.scale;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float score = partial[0];
+        float m_new = max(m, score);
+        float alpha = exp(m - m_new);
+        float w = exp(score - m_new);
+        l = l * alpha + w;
+        acc = acc * alpha + w * v_cache[idx];
+        m = m_new;
+    }
+
+    attn_out[(size_t)h * p.head_dim + tid] = acc / l;
+}
+
+kernel void residual_add_kernel(
+    device float *x                      [[buffer(0)]],
+    device const float *tmp              [[buffer(1)]],
+    constant uint &n                     [[buffer(2)]],
+    uint tid                             [[thread_position_in_grid]])
+{
+    if (tid >= n) return;
+    x[tid] += tmp[tid];
+}
+
+kernel void silu_mul_kernel(
+    device float *gate                   [[buffer(0)]],
+    device const float *up               [[buffer(1)]],
+    constant uint &n                     [[buffer(2)]],
+    uint tid                             [[thread_position_in_grid]])
+{
+    if (tid >= n) return;
+    float g = gate[tid];
+    gate[tid] = (g / (1.0f + exp(-g))) * up[tid];
+}
