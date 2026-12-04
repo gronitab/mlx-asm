@@ -60,6 +60,7 @@ typedef struct {
 
     /* CPU runtime scratch & KV cache */
     float *x, *xn, *q, *k, *v, *attn_out, *gate, *up, *tmp, *scores, *logits;
+    float *rope_inv_freq, *rope_cos, *rope_sin;
     ai_block_q8_0 *xq8;
     float *k_cache;              /* [n_layers, max_seq, kv_dim] */
     float *v_cache;              /* [n_layers, max_seq, kv_dim] */

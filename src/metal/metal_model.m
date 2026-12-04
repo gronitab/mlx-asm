@@ -8,6 +8,7 @@
 #include "../model.h"
 
 #define AI_METAL_MAX_BATCH 64
+#define AI_FLASH_SPLITS    16
 
 struct ai_metal_model {
     id<MTLDevice> device;
@@ -20,6 +21,8 @@ struct ai_metal_model {
     id<MTLComputePipelineState> pso_matvec_swiglu_rms;
     id<MTLComputePipelineState> pso_qk_both;
     id<MTLComputePipelineState> pso_gqa;
+    id<MTLComputePipelineState> pso_flash_s1;
+    id<MTLComputePipelineState> pso_flash_red;
     id<MTLComputePipelineState> pso_argmax;
 
     /* Batched prefill PSOs */
@@ -32,6 +35,7 @@ struct ai_metal_model {
 
     id<MTLBuffer> gguf_buf;
     id<MTLBuffer> x, q, attn_out, gate, logits, argmax_out;
+    id<MTLBuffer> flash_acc, flash_ml;
     id<MTLBuffer> k_cache, v_cache;
 
     /* Batched prefill scratch (up to AI_METAL_MAX_BATCH tokens) */
@@ -51,6 +55,7 @@ typedef struct {
     uint32_t has_q_norm, has_k_norm, k_offset;
 } qk_both_params_t;
 typedef struct { uint32_t head_dim, kv_dim, kv_mul, pos, layer_offset; float scale; } gqa_params_t;
+typedef struct { uint32_t head_dim, kv_dim, kv_mul, pos, layer_offset, n_splits; float scale; } flash_dec_params_t;
 
 typedef struct { uint32_t M, B, nblocks, y_stride, y_offset, add_res; } mm_sg_params_t;
 typedef struct { uint32_t B, n_embd; } emb_batch_params_t;
@@ -125,6 +130,8 @@ int ai_metal_model_init(ai_model_t *m, const char *shader_path)
         mm->pso_matvec_swiglu_rms = build_pso(dev, lib, @"matvec_swiglu_rms_q8_0_f32_kernel");
         mm->pso_qk_both           = build_pso(dev, lib, @"qk_norm_rope_both_kernel");
         mm->pso_gqa               = build_pso(dev, lib, @"gqa_attention_kernel");
+        mm->pso_flash_s1          = build_pso(dev, lib, @"flash_decode_stage1_kernel");
+        mm->pso_flash_red         = build_pso(dev, lib, @"flash_decode_reduce_kernel");
         mm->pso_argmax            = build_pso(dev, lib, @"argmax_f32_kernel");
 
         mm->pso_embed_batch       = build_pso(dev, lib, @"embed_q8_0_batch_kernel");
@@ -136,7 +143,7 @@ int ai_metal_model_init(ai_model_t *m, const char *shader_path)
 
         if (!mm->pso_embed || !mm->pso_matvec_rms_q8 || !mm->pso_matvec_q8_add ||
             !mm->pso_matvec_qkv_rms || !mm->pso_matvec_swiglu_rms ||
-            !mm->pso_qk_both || !mm->pso_gqa || !mm->pso_argmax ||
+            !mm->pso_qk_both || !mm->pso_gqa || !mm->pso_flash_s1 || !mm->pso_flash_red || !mm->pso_argmax ||
             !mm->pso_embed_batch || !mm->pso_rmsnorm_batch || !mm->pso_matmul_sg ||
             !mm->pso_qk_both_batch || !mm->pso_gqa_batch || !mm->pso_silu_batch) {
             m->metal = mm;
@@ -162,6 +169,8 @@ int ai_metal_model_init(ai_model_t *m, const char *shader_path)
         mm->gate       = alloc_shared(dev, m->n_ff * sizeof(float));
         mm->logits     = alloc_shared(dev, m->vocab_size * sizeof(float));
         mm->argmax_out = alloc_shared(dev, 16);
+        mm->flash_acc  = alloc_shared(dev, (size_t)m->n_heads * AI_FLASH_SPLITS * m->head_dim * sizeof(float));
+        mm->flash_ml   = alloc_shared(dev, (size_t)m->n_heads * AI_FLASH_SPLITS * 2 * sizeof(float));
 
         size_t kv_bytes = (size_t)m->n_layers * m->max_seq * m->kv_dim * sizeof(float);
         mm->k_cache    = alloc_shared(dev, kv_bytes);
@@ -187,12 +196,12 @@ void ai_metal_model_free(ai_model_t *m)
         ai_metal_model_t *mm = m->metal;
         mm->pso_embed = nil; mm->pso_matvec_rms_q8 = nil; mm->pso_matvec_q8_add = nil;
         mm->pso_matvec_qkv_rms = nil; mm->pso_matvec_swiglu_rms = nil;
-        mm->pso_qk_both = nil; mm->pso_gqa = nil; mm->pso_argmax = nil;
+        mm->pso_qk_both = nil; mm->pso_gqa = nil; mm->pso_flash_s1 = nil; mm->pso_flash_red = nil; mm->pso_argmax = nil;
         mm->pso_embed_batch = nil; mm->pso_rmsnorm_batch = nil; mm->pso_matmul_sg = nil;
         mm->pso_qk_both_batch = nil; mm->pso_gqa_batch = nil; mm->pso_silu_batch = nil;
         mm->gguf_buf = nil;
         mm->x = nil; mm->q = nil; mm->attn_out = nil;
-        mm->gate = nil; mm->logits = nil; mm->argmax_out = nil; mm->k_cache = nil; mm->v_cache = nil;
+        mm->gate = nil; mm->logits = nil; mm->argmax_out = nil; mm->flash_acc = nil; mm->flash_ml = nil; mm->k_cache = nil; mm->v_cache = nil;
         mm->b_toks = nil; mm->b_x = nil; mm->b_xn = nil; mm->b_q = nil;
         mm->b_attn_out = nil; mm->b_gate = nil; mm->b_up = nil;
         mm->library = nil; mm->queue = nil; mm->device = nil;
@@ -437,15 +446,39 @@ const float *ai_metal_model_forward(ai_model_t *m, int32_t token_id, uint32_t po
             [enc dispatchThreadgroups:MTLSizeMake(m->n_heads + m->n_kv_heads, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(m->head_dim, 1, 1)];
 
-            gqa_params_t gp = { m->head_dim, m->kv_dim, kv_mul, pos, layer_off, attn_scale };
-            [enc setComputePipelineState:mm->pso_gqa];
-            [enc setBuffer:mm->attn_out offset:0 atIndex:0];
-            [enc setBuffer:mm->q offset:0 atIndex:1];
-            [enc setBuffer:mm->k_cache offset:0 atIndex:2];
-            [enc setBuffer:mm->v_cache offset:0 atIndex:3];
-            [enc setBytes:&gp length:sizeof(gp) atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake(m->n_heads, 1, 1)
-                threadsPerThreadgroup:MTLSizeMake(m->head_dim, 1, 1)];
+            if (pos >= 64) {
+                /* 2-stage split-KV FlashDecoding across 256 threadgroups */
+                flash_dec_params_t fp_dec = {
+                    m->head_dim, m->kv_dim, kv_mul, pos, layer_off, AI_FLASH_SPLITS, attn_scale
+                };
+                [enc setComputePipelineState:mm->pso_flash_s1];
+                [enc setBuffer:mm->flash_acc offset:0 atIndex:0];
+                [enc setBuffer:mm->flash_ml offset:0 atIndex:1];
+                [enc setBuffer:mm->q offset:0 atIndex:2];
+                [enc setBuffer:mm->k_cache offset:0 atIndex:3];
+                [enc setBuffer:mm->v_cache offset:0 atIndex:4];
+                [enc setBytes:&fp_dec length:sizeof(fp_dec) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(m->n_heads, AI_FLASH_SPLITS, 1)
+                    threadsPerThreadgroup:MTLSizeMake(m->head_dim, 1, 1)];
+
+                [enc setComputePipelineState:mm->pso_flash_red];
+                [enc setBuffer:mm->attn_out offset:0 atIndex:0];
+                [enc setBuffer:mm->flash_acc offset:0 atIndex:1];
+                [enc setBuffer:mm->flash_ml offset:0 atIndex:2];
+                [enc setBytes:&fp_dec length:sizeof(fp_dec) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(m->n_heads, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(m->head_dim, 1, 1)];
+            } else {
+                gqa_params_t gp = { m->head_dim, m->kv_dim, kv_mul, pos, layer_off, attn_scale };
+                [enc setComputePipelineState:mm->pso_gqa];
+                [enc setBuffer:mm->attn_out offset:0 atIndex:0];
+                [enc setBuffer:mm->q offset:0 atIndex:1];
+                [enc setBuffer:mm->k_cache offset:0 atIndex:2];
+                [enc setBuffer:mm->v_cache offset:0 atIndex:3];
+                [enc setBytes:&gp length:sizeof(gp) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(m->n_heads, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(m->head_dim, 1, 1)];
+            }
 
             enc_matvec_q8_add(enc, mm, mm->x, L->off_wo, mm->attn_out, m->n_embd, nb_q);
 

@@ -58,6 +58,11 @@ void ref_rmsnorm_f32(float *out, const float *x, const float *weight, size_t n, 
 void c_rmsnorm_f32(float *out, const float *x, const float *weight, size_t n, float eps);
 void cvec_rmsnorm_f32(float *out, const float *x, const float *weight, size_t n, float eps);
 
+/* Assembly vector ops for Attention V-acc, residual connections, and NeoX RoPE */
+void ai_axpy_f32(float *dst, const float *src, float a, size_t n);
+void ai_add_f32(float *dst, const float *src, size_t n);
+void ai_rope_apply_f32(float *head, const float *cos_tab, const float *sin_tab, size_t half);
+
 /* Optional Apple Metal GPU backend (enabled when AI_HAS_METAL=1 on macOS) */
 #ifdef AI_HAS_METAL
 typedef struct ai_metal_ctx ai_metal_ctx;

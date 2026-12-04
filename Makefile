@@ -48,7 +48,7 @@ MODEL_OBJ := $(BUILD)/gguf.o $(BUILD)/tokenizer.o $(BUILD)/model.o $(METAL_MODEL
 
 .PHONY: all test bench bench-0.8b clean
 
-all: $(BUILD)/ai-run $(BUILD)/test_dot $(BUILD)/test_kernels $(BUILD)/bench_dot $(BUILD)/bench_0_8b
+all: $(BUILD)/mlx-asm $(BUILD)/test_dot $(BUILD)/test_kernels $(BUILD)/bench_dot $(BUILD)/bench_0_8b
 
 $(BUILD):
 	mkdir -p $(BUILD)
@@ -77,7 +77,7 @@ $(BUILD)/tokenizer.o: src/tokenizer.c src/tokenizer.h src/gguf.h | $(BUILD)
 $(BUILD)/model.o: src/model.c src/model.h src/gguf.h src/kernels.h | $(BUILD)
 	$(CC) $(CFLAGS) -Isrc -c $< -o $@
 
-$(BUILD)/ai-run: src/main.c $(KERNEL_OBJ) $(MODEL_OBJ)
+$(BUILD)/mlx-asm: src/main.c $(KERNEL_OBJ) $(MODEL_OBJ)
 	$(CC) $(CFLAGS) -Isrc $^ $(LDFLAGS) -o $@
 
 $(BUILD)/test_dot: tests/test_dot.c $(KERNEL_OBJ)

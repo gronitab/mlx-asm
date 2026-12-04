@@ -137,6 +137,14 @@ int ai_model_init(ai_model_t *m, const gguf_file_t *g, uint32_t max_seq)
     m->logits   = calloc(m->vocab_size, sizeof(float));
     m->xq8      = calloc(max_q8_dim / AI_QK8_0, sizeof(ai_block_q8_0));
 
+    uint32_t half = m->head_dim / 2;
+    m->rope_inv_freq = malloc(half * sizeof(float));
+    m->rope_cos      = malloc(half * sizeof(float));
+    m->rope_sin      = malloc(half * sizeof(float));
+    for (uint32_t i = 0; i < half; i++) {
+        m->rope_inv_freq[i] = powf(m->rope_theta, -2.0f * (float)i / (float)m->head_dim);
+    }
+
     size_t kv_elems = (size_t)m->n_layers * m->max_seq * m->kv_dim;
     m->k_cache = calloc(kv_elems, sizeof(float));
     m->v_cache = calloc(kv_elems, sizeof(float));
@@ -157,6 +165,7 @@ void ai_model_free(ai_model_t *m)
     free(m->x); free(m->xn); free(m->q); free(m->k); free(m->v);
     free(m->attn_out); free(m->gate); free(m->up); free(m->tmp);
     free(m->scores); free(m->logits); free(m->xq8);
+    free(m->rope_inv_freq); free(m->rope_cos); free(m->rope_sin);
     free(m->k_cache); free(m->v_cache);
     memset(m, 0, sizeof(*m));
 }
@@ -179,20 +188,30 @@ static void dequant_row_q8_0(float *out, const ai_block_q8_0 *row, size_t nblock
     }
 }
 
-static void rope_neox_f32(float *vec, uint32_t n_heads, uint32_t head_dim, uint32_t pos, float theta)
+static void rope_prepare_pos(ai_model_t *m, uint32_t pos)
 {
-    uint32_t half = head_dim / 2;
+    uint32_t half = m->head_dim / 2;
+    for (uint32_t i = 0; i < half; i++) {
+        float ang = (float)pos * m->rope_inv_freq[i];
+        m->rope_cos[i] = cosf(ang);
+        m->rope_sin[i] = sinf(ang);
+    }
+}
+
+static void rope_neox_fast(const ai_model_t *m, float *vec, uint32_t n_heads, ai_backend_t backend)
+{
+    uint32_t half = m->head_dim / 2;
     for (uint32_t h = 0; h < n_heads; h++) {
-        float *head = vec + (size_t)h * head_dim;
-        for (uint32_t i = 0; i < half; i++) {
-            float freq = powf(theta, -2.0f * (float)i / (float)head_dim);
-            float ang = (float)pos * freq;
-            float c = cosf(ang);
-            float s = sinf(ang);
-            float v0 = head[i];
-            float v1 = head[i + half];
-            head[i]        = v0 * c - v1 * s;
-            head[i + half] = v0 * s + v1 * c;
+        float *head = vec + (size_t)h * m->head_dim;
+        if (backend == AI_BACKEND_ASM) {
+            ai_rope_apply_f32(head, m->rope_cos, m->rope_sin, half);
+        } else {
+            for (uint32_t i = 0; i < half; i++) {
+                float c = m->rope_cos[i], s = m->rope_sin[i];
+                float v0 = head[i], v1 = head[i + half];
+                head[i]        = v0 * c - v1 * s;
+                head[i + half] = v0 * s + v1 * c;
+            }
         }
     }
 }
@@ -282,6 +301,7 @@ const float *ai_model_forward(ai_model_t *m, int32_t token_id, uint32_t pos,
 
     uint32_t kv_mul = m->n_heads / m->n_kv_heads;
     float attn_scale = 1.0f / sqrtf((float)m->head_dim);
+    rope_prepare_pos(m, pos);
 
     for (uint32_t l = 0; l < m->n_layers; l++) {
         const ai_layer_t *L = &m->layers[l];
@@ -313,8 +333,8 @@ const float *ai_model_forward(ai_model_t *m, int32_t token_id, uint32_t pos,
             }
         }
 
-        rope_neox_f32(m->q, m->n_heads, m->head_dim, pos, m->rope_theta);
-        rope_neox_f32(kc_pos, m->n_kv_heads, m->head_dim, pos, m->rope_theta);
+        rope_neox_fast(m, m->q, m->n_heads, backend);
+        rope_neox_fast(m, kc_pos, m->n_kv_heads, backend);
 
         for (uint32_t h = 0; h < m->n_heads; h++) {
             uint32_t kvh = h / kv_mul;
@@ -331,13 +351,15 @@ const float *ai_model_forward(ai_model_t *m, int32_t token_id, uint32_t pos,
             for (uint32_t t = 0; t <= pos; t++) {
                 float a = m->scores[t];
                 const float *vt = m->v_cache + layer_off + (size_t)t * m->kv_dim + (size_t)kvh * m->head_dim;
-                for (uint32_t d = 0; d < m->head_dim; d++) oh[d] += a * vt[d];
+                if (backend == AI_BACKEND_ASM) ai_axpy_f32(oh, vt, a, m->head_dim);
+                else for (uint32_t d = 0; d < m->head_dim; d++) oh[d] += a * vt[d];
             }
         }
 
         ai_quantize_q8_0(m->attn_out, m->xq8, m->q_dim);
         run_matvec_q8(m->tmp, L->wo, m->xq8, m->n_embd, nb_q, backend, nthreads);
-        for (uint32_t i = 0; i < m->n_embd; i++) m->x[i] += m->tmp[i];
+        if (backend == AI_BACKEND_ASM) ai_add_f32(m->x, m->tmp, m->n_embd);
+        else for (uint32_t i = 0; i < m->n_embd; i++) m->x[i] += m->tmp[i];
 
         run_rmsnorm(m->xn, m->x, L->ffn_norm, m->n_embd, m->rms_eps, backend);
         ai_quantize_q8_0(m->xn, m->xq8, m->n_embd);
@@ -352,7 +374,8 @@ const float *ai_model_forward(ai_model_t *m, int32_t token_id, uint32_t pos,
 
         ai_quantize_q8_0(m->gate, m->xq8, m->n_ff);
         run_matvec_q8(m->tmp, L->wdown, m->xq8, m->n_embd, nb_ff, backend, nthreads);
-        for (uint32_t i = 0; i < m->n_embd; i++) m->x[i] += m->tmp[i];
+        if (backend == AI_BACKEND_ASM) ai_add_f32(m->x, m->tmp, m->n_embd);
+        else for (uint32_t i = 0; i < m->n_embd; i++) m->x[i] += m->tmp[i];
     }
 
     run_rmsnorm(m->xn, m->x, m->output_norm, m->n_embd, m->rms_eps, backend);
@@ -373,6 +396,7 @@ static void forward_no_logits(ai_model_t *m, int32_t token_id, uint32_t pos,
 
     uint32_t kv_mul = m->n_heads / m->n_kv_heads;
     float attn_scale = 1.0f / sqrtf((float)m->head_dim);
+    rope_prepare_pos(m, pos);
 
     for (uint32_t l = 0; l < m->n_layers; l++) {
         const ai_layer_t *L = &m->layers[l];
@@ -403,8 +427,8 @@ static void forward_no_logits(ai_model_t *m, int32_t token_id, uint32_t pos,
             }
         }
 
-        rope_neox_f32(m->q, m->n_heads, m->head_dim, pos, m->rope_theta);
-        rope_neox_f32(kc_pos, m->n_kv_heads, m->head_dim, pos, m->rope_theta);
+        rope_neox_fast(m, m->q, m->n_heads, backend);
+        rope_neox_fast(m, kc_pos, m->n_kv_heads, backend);
 
         for (uint32_t h = 0; h < m->n_heads; h++) {
             uint32_t kvh = h / kv_mul;
@@ -503,8 +527,9 @@ static void prefill_b4_asm(ai_model_t *m, const int32_t *tokens, uint32_t pos0,
                                    L->attn_k_norm, m->head_dim, m->rms_eps);
                 }
             }
-            rope_neox_f32(qt, m->n_heads, m->head_dim, pos, m->rope_theta);
-            rope_neox_f32(kt, m->n_kv_heads, m->head_dim, pos, m->rope_theta);
+            rope_prepare_pos(m, pos);
+            rope_neox_fast(m, qt, m->n_heads, AI_BACKEND_ASM);
+            rope_neox_fast(m, kt, m->n_kv_heads, AI_BACKEND_ASM);
 
             float *aot = bao + (size_t)t * m->q_dim;
             for (uint32_t h = 0; h < m->n_heads; h++) {
@@ -520,14 +545,14 @@ static void prefill_b4_asm(ai_model_t *m, const int32_t *tokens, uint32_t pos0,
                 for (uint32_t s = 0; s <= pos; s++) {
                     float a = m->scores[s];
                     const float *vs = m->v_cache + layer_off + (size_t)s * m->kv_dim + (size_t)kvh * m->head_dim;
-                    for (uint32_t d = 0; d < m->head_dim; d++) oh[d] += a * vs[d];
+                    ai_axpy_f32(oh, vs, a, m->head_dim);
                 }
             }
             ai_quantize_q8_0(aot, bxq + (size_t)t * nb_q, m->q_dim);
         }
 
         ai_matmul_q8_0_b4_mt(btmp, L->wo, bxq, m->n_embd, nb_q, m->n_embd, nthreads);
-        for (size_t i = 0; i < 4 * (size_t)m->n_embd; i++) bx[i] += btmp[i];
+        ai_add_f32(bx, btmp, 4 * (size_t)m->n_embd);
 
         for (int t = 0; t < 4; t++) {
             ai_rmsnorm_f32(bxn + (size_t)t * m->n_embd, bx + (size_t)t * m->n_embd,
@@ -543,7 +568,7 @@ static void prefill_b4_asm(ai_model_t *m, const int32_t *tokens, uint32_t pos0,
             ai_quantize_q8_0(bgate + (size_t)t * m->n_ff, bxq + (size_t)t * nb_ff, m->n_ff);
         }
         ai_matmul_q8_0_b4_mt(btmp, L->wdown, bxq, m->n_embd, nb_ff, m->n_embd, nthreads);
-        for (size_t i = 0; i < 4 * (size_t)m->n_embd; i++) bx[i] += btmp[i];
+        ai_add_f32(bx, btmp, 4 * (size_t)m->n_embd);
     }
 
     if (compute_last_logits) {

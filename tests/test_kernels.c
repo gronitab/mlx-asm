@@ -119,6 +119,65 @@ static int test_rmsnorm_f32(void)
     return failures;
 }
 
+static int test_vec_ops(void)
+{
+    int failures = 0;
+    const size_t sizes[] = {1, 3, 4, 15, 16, 33, 64, 128, 1024};
+    for (size_t k = 0; k < sizeof(sizes) / sizeof(sizes[0]); k++) {
+        size_t n = sizes[k];
+        float *a = alloc_random_f32(n, 900 + (unsigned)k);
+        float *b = alloc_random_f32(n, 950 + (unsigned)k);
+        float *ref_axpy = malloc(n * sizeof(float));
+        float *got_axpy = malloc(n * sizeof(float));
+        float *ref_add  = malloc(n * sizeof(float));
+        float *got_add  = malloc(n * sizeof(float));
+        memcpy(ref_axpy, a, n * sizeof(float));
+        memcpy(got_axpy, a, n * sizeof(float));
+        memcpy(ref_add,  a, n * sizeof(float));
+        memcpy(got_add,  a, n * sizeof(float));
+
+        float alpha = 0.375f;
+        for (size_t i = 0; i < n; i++) {
+            ref_axpy[i] += alpha * b[i];
+            ref_add[i]  += b[i];
+        }
+        ai_axpy_f32(got_axpy, b, alpha, n);
+        ai_add_f32(got_add, b, n);
+
+        float d1 = max_abs_diff(ref_axpy, got_axpy, n);
+        float d2 = max_abs_diff(ref_add,  got_add,  n);
+        int ok = (d1 <= 1e-5f) && (d2 <= 1e-5f);
+        printf("vec_ops     n=%-6zu  axpy=%.2e  add=%.2e  %s\n", n, d1, d2, ok ? "ok" : "FAIL");
+        failures += !ok;
+        free(a); free(b); free(ref_axpy); free(got_axpy); free(ref_add); free(got_add);
+    }
+
+    /* RoPE apply test (half=64 -> head_dim=128) */
+    {
+        size_t half = 64;
+        float *h_ref = alloc_random_f32(half * 2, 1001);
+        float *h_got = malloc(half * 2 * sizeof(float));
+        memcpy(h_got, h_ref, half * 2 * sizeof(float));
+        float *ct = malloc(half * sizeof(float));
+        float *st = malloc(half * sizeof(float));
+        for (size_t i = 0; i < half; i++) {
+            float ang = 17.0f * powf(1000000.0f, -2.0f * (float)i / 128.0f);
+            ct[i] = cosf(ang);
+            st[i] = sinf(ang);
+            float v0 = h_ref[i], v1 = h_ref[i + half];
+            h_ref[i]        = v0 * ct[i] - v1 * st[i];
+            h_ref[i + half] = v0 * st[i] + v1 * ct[i];
+        }
+        ai_rope_apply_f32(h_got, ct, st, half);
+        float d = max_abs_diff(h_ref, h_got, half * 2);
+        int ok = d <= 1e-5f;
+        printf("rope_apply  half=%-3zu  max_diff=%.2e  %s\n", half, d, ok ? "ok" : "FAIL");
+        failures += !ok;
+        free(h_ref); free(h_got); free(ct); free(st);
+    }
+    return failures;
+}
+
 #ifdef AI_HAS_METAL
 static int test_metal_kernels(void)
 {
@@ -227,6 +286,7 @@ int main(void)
     failures += test_matvec_f32();
     failures += test_matvec_q8_0();
     failures += test_rmsnorm_f32();
+    failures += test_vec_ops();
 #ifdef AI_HAS_METAL
     failures += test_metal_kernels();
 #endif

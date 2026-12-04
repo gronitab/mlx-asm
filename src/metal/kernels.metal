@@ -969,6 +969,123 @@ kernel void silu_mul_batch_kernel(
     gate[tid] = (g / (1.0f + exp(-g))) * up[tid];
 }
 
+/* ==================== 2-Stage Split-KV FlashDecoding (Long-Context Decode) ==================== */
+
+struct flash_dec_params {
+    uint head_dim;
+    uint kv_dim;
+    uint kv_mul;
+    uint pos;
+    uint layer_offset;
+    uint n_splits;
+    float scale;
+};
+
+/*
+ * Stage 1: Grid = (n_heads, n_splits, 1) -> e.g. 16 x 16 = 256 threadgroups!
+ * Saturates all GPU cores on M5 (10 cores) & M3 Ultra (60 cores) at long context.
+ */
+kernel void flash_decode_stage1_kernel(
+    device float *partial_acc            [[buffer(0)]],
+    device float *partial_ml             [[buffer(1)]],
+    device const float *q                [[buffer(2)]],
+    device const float *k_cache          [[buffer(3)]],
+    device const float *v_cache          [[buffer(4)]],
+    constant flash_dec_params &p         [[buffer(5)]],
+    uint2 tg_id                          [[threadgroup_position_in_grid]],
+    uint tid                             [[thread_index_in_threadgroup]],
+    uint sg_id                           [[simdgroup_index_in_threadgroup]],
+    uint lane                            [[thread_index_in_simdgroup]])
+{
+    threadgroup float partial[8];
+    uint h = tg_id.x;
+    uint s = tg_id.y;
+    uint slot = h * p.n_splits + s;
+
+    uint seq_len = p.pos + 1;
+    uint chunk = (seq_len + p.n_splits - 1) / p.n_splits;
+    uint t_start = s * chunk;
+    uint t_end = min(t_start + chunk, seq_len);
+
+    if (t_start >= t_end) {
+        partial_acc[(size_t)slot * p.head_dim + tid] = 0.0f;
+        if (tid == 0) {
+            partial_ml[slot * 2 + 0] = -INFINITY;
+            partial_ml[slot * 2 + 1] = 0.0f;
+        }
+        return;
+    }
+
+    uint kvh = h / p.kv_mul;
+    uint k_head_off = p.layer_offset + kvh * p.head_dim;
+    float qd = q[(size_t)h * p.head_dim + tid];
+
+    float m = -INFINITY;
+    float l = 0.0f;
+    float acc = 0.0f;
+    uint n_sg = (p.head_dim + 31) / 32;
+
+    for (uint t = t_start; t < t_end; t++) {
+        uint idx = k_head_off + t * p.kv_dim + tid;
+        float dot = simd_sum(qd * k_cache[idx]);
+        if (lane == 0) partial[sg_id] = dot;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (sg_id == 0) {
+            float total = simd_sum((lane < n_sg) ? partial[lane] : 0.0f);
+            if (lane == 0) partial[0] = total * p.scale;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float score = partial[0];
+        float m_new = max(m, score);
+        float alpha = exp(m - m_new);
+        float w = exp(score - m_new);
+        l = l * alpha + w;
+        acc = acc * alpha + w * v_cache[idx];
+        m = m_new;
+    }
+
+    partial_acc[(size_t)slot * p.head_dim + tid] = acc;
+    if (tid == 0) {
+        partial_ml[slot * 2 + 0] = m;
+        partial_ml[slot * 2 + 1] = l;
+    }
+}
+
+/*
+ * Stage 2: Grid = (n_heads, 1, 1), TG = (head_dim, 1, 1), ZERO threadgroup barriers!
+ */
+kernel void flash_decode_reduce_kernel(
+    device float *attn_out               [[buffer(0)]],
+    device const float *partial_acc      [[buffer(1)]],
+    device const float *partial_ml       [[buffer(2)]],
+    constant flash_dec_params &p         [[buffer(3)]],
+    uint h                               [[threadgroup_position_in_grid]],
+    uint tid                             [[thread_index_in_threadgroup]])
+{
+    uint base = h * p.n_splits;
+    float m_global = -INFINITY;
+    for (uint s = 0; s < p.n_splits; s++) {
+        float ms = partial_ml[(base + s) * 2 + 0];
+        if (ms > m_global) m_global = ms;
+    }
+
+    float l_tot = 0.0f;
+    float acc_tot = 0.0f;
+    for (uint s = 0; s < p.n_splits; s++) {
+        float ms = partial_ml[(base + s) * 2 + 0];
+        float ls = partial_ml[(base + s) * 2 + 1];
+        if (ls > 0.0f) {
+            float w = exp(ms - m_global);
+            l_tot += w * ls;
+            acc_tot += w * partial_acc[(size_t)(base + s) * p.head_dim + tid];
+        }
+    }
+
+    attn_out[(size_t)h * p.head_dim + tid] = acc_tot / l_tot;
+}
+
 struct gqa_params {
     uint head_dim;
     uint kv_dim;
