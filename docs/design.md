@@ -1,34 +1,63 @@
-# Assembly Infer — Design Doc (v0.1)
+# Assembly Infer — Design Doc (v0.2)
 
 ## Goal
-An LLM inference engine (training later) in the style of llama.cpp / SGLang, with the compute core written in hand-written assembly. Motivation: xAI's move to rewrite its inference/training stack in a lower-level language.
+Build a minimal LLM inference engine (and later training experiments) to compare **raw hand-written assembly** head-to-head against **C compiler output**, **Apple Silicon Metal GPU kernels**, and **`llama.cpp`**, starting with a **~0.8B model trial run** before scaling up to larger models (7B–32B+).
 
-## Honest premise
-LLM decode is memory-bandwidth-bound. Hand assembly only beats `gcc -O3 -mavx2` where the compiler makes poor choices (quantized dequant+dot, fused ops, tiling, prefetch). The PoC bench confirms it: asm wins at cache-resident sizes (135 vs 68 GB/s at n=1024) and ties the C AVX2 version once DRAM-bound (24 vs 22 GB/s at 16M). So the strategy is **assembly for hot kernels, minimal glue around them**, not assembly for everything.
+Inspired by xAI moving its inference and training stack lower-level, this project tests where hand-written assembly actually wins, where GPU kernels win, and how to combine both cleanly on real hardware.
+
+## Target hardware & 0.8B trial plan
+Primary testbed: **Apple M4** (`lint-hqc-03`, 10-core CPU with NEON + `DotProd` + `I8MM` + **SME/SME2**, 10-core Metal 3 GPU, 16 GB unified memory @ ~120 GB/s). Secondary dev/CI host: **Linux x86-64** (AVX2/FMA).
+
+### Side-by-side comparison matrix (0.8B trial)
+Every op and, once assembled, the full **~0.8B transformer** (e.g., Qwen3.5-0.8B / Qwen3-0.6B in GGUF `Q8_0` & `Q4_0`) is benchmarked across four backends on the exact same weights and inputs:
+
+| Backend | Implementation | Role |
+|---|---|---|
+| **Ref / C** | `src/ref/*.c` (`-fno-tree-vectorize` and `-O3`) | Correctness oracle + compiler baseline |
+| **ARM64 Asm** | `src/aarch64/*.S` (NEON, `sdot`/`i8mm`, M4 `SME`) | Raw hand-tuned CPU assembly (1-thread & multi-thread) |
+| **Metal GPU** | `src/metal/*.metal` + `metal_backend.m` | Custom Metal 3 compute shaders on M4 GPU (unified memory, zero-copy) |
+| **x86-64 Asm** | `src/x86_64/*.S` (AVX2/FMA) | Linux dev & x86 comparison |
+| **`llama.cpp`** | External baseline (CPU + Metal) | Ground-truth logits & tok/s bar to match/beat |
+
+### Typical 0.8B model shapes (benchmarked from M1 onward)
+Using Qwen-family 0.8B dimensions (`hidden=1024`, `intermediate=3072`, `vocab=151936`, ~24–28 layers):
+- Attention QKV / O projections: `1024 × 1024` (and GQA K/V projections)
+- FFN gate / up projections: `3072 × 1024`
+- FFN down projection: `1024 × 3072`
+- LM head projection: `151936 × 1024`
+- RMSNorm: `1024`
+
+## Honest performance premise
+- **Single-token LLM decode is memory-bandwidth-bound.** Reading weights from RAM dominates compute.
+- **Why quantization + assembly matters:** Moving from F32 (4 B/weight) to Q8_0 (~1.1 B/weight) or Q4_0 (~0.56 B/weight) cuts memory traffic 3.5–7×. Compilers frequently generate poor inner loops for quantized dequant-dot; hand-written ARM64 `sdot`/`i8mm` and M4 `SME` assembly can saturate cache and memory cleanly.
+- **Why Metal GPU matters on Mac:** Apple does not expose GPU assembly (AGX ISA is private), only Metal Shading Language (MSL). However, on Apple Silicon the GPU has unified zero-copy access to the same RAM (`MTLResourceStorageModeShared`) and easily saturates full memory bandwidth (and dominates prompt prefill). Combining **raw ARM64 assembly** with **custom Metal GPU kernels** lets us measure the exact crossover point between CPU asm and GPU on a 0.8B model before scaling up.
+- **Where assembly stays:** Hot math kernels live in `.S`; Metal shaders live in `.metal`; orchestration, GGUF loading, tokenizer, and the HTTP/SSE server stay thin in C/Obj-C (with an optional Linux pure-syscall server experiment later).
 
 ## Architecture
-| Layer | Language | Contents |
-|---|---|---|
-| L0 kernels | asm (`src/x86_64`, later `src/aarch64`) | dot, matvec, GEMM tiles, q8_0/q4_0 dequant-dot, RMSNorm, softmax, RoPE, SiLU |
-| L1 runtime | asm + thin C ABI | mmap weights, arena allocator, thread pool (futex), CPU feature dispatch (cpuid) |
-| L2 model | C first, asm later | GGUF loader, tokenizer, transformer forward pass, KV cache |
-| L3 server | C/other | CLI, then HTTP API, batching/prefix cache (SGLang-style RadixAttention) |
-
-Every asm kernel has a plain-C reference (`src/ref`) used for correctness tests and as a bench baseline. ABI: System V AMD64, so kernels are callable from C and testable anywhere.
+```
+src/
+├── kernels.h            # Shared C ABI across all backends
+├── asm_macros.h         # ELF (Linux) / Mach-O (macOS) assembly macros
+├── ref/                 # Portable C scalar + -O3 reference kernels
+├── aarch64/             # Hand-written ARM64 NEON / sdot / SME assembly (.S)
+├── x86_64/              # Hand-written x86-64 AVX2/FMA assembly (.S)
+└── metal/               # Runtime-compiled Metal 3 compute shaders (.metal + .m)
+tests/                   # Numerical accuracy tests vs double-precision reference
+bench/                   # Side-by-side GB/s & 0.8B layer latency benchmarks
+```
 
 ## Milestones
-1. **M0 (done)** — `ai_dot_f32` AVX2/FMA, tests vs reference, bench vs C scalar / C AVX2.
-2. M1 — f32 matvec + RMSNorm, softmax, RoPE, SiLU; runtime cpuid dispatch (AVX2 / AVX-512 / scalar fallback).
-3. M2 — q8_0 and q4_0 dequant-dot kernels; GGUF loader; load a tiny model (e.g. TinyLlama / SmolLM).
-4. M3 — end-to-end single-token decode, validated against llama.cpp logits; tokens/s benchmark vs llama.cpp on the same box.
-5. M4 — multithreading (row-partitioned matvec), KV cache, batched prefill GEMM tiles.
-6. M5 — aarch64 NEON port; GPU is out of scope (would need PTX/SASS, not plain assembly).
-7. M6 — training: backward kernels (matmul grads, norm/softmax backward), AdamW, bf16. Research stage.
-
-## Risks
-- Maintenance/portability cost of asm per ISA; mitigated by the C reference and a small kernel set.
-- Little gain at DRAM bound; quantization (fewer bytes) matters more than instruction scheduling.
-- Training on CPU is not competitive; real xAI-scale training needs GPUs.
+1. **M0 (done)** — x86-64 AVX2 `ai_dot_f32`, tests, bench.
+2. **M1 (current)** — Cross-platform M4 + x86-64 core kernels & side-by-side benchmark at 0.8B shapes:
+   - `dot_f32`, `matvec_f32`, `matvec_q8_0`, `rmsnorm_f32`
+   - Backends: C scalar, C `-O3`, raw ARM64 NEON/`sdot` asm (1T + MT), Apple M4 Metal GPU, x86-64 AVX2 asm
+   - Verified numerically against double-precision C reference on Linux x86-64 and Apple M4.
+3. **M2** — Add remaining transformer ops (`softmax`, `rope`, `silu_mul`, `q4_0` matvec, M4 `SME` prefill GEMM tile) + GGUF loader + tokenizer.
+4. **M3 (0.8B trial)** — End-to-end 0.8B GGUF forward pass & autoregressive decode (KV cache), logit-verified against `llama.cpp`, full side-by-side tok/s comparison (C vs ARM64 asm vs Metal GPU vs `llama.cpp`).
+5. **M4 (Server)** — Minimal OpenAI-compatible HTTP + SSE streaming server (`/v1/completions`, `/v1/chat/completions`), continuous batching / prefix caching experiments.
+6. **M5 (Scale up)** — Scale benchmark to 7B / 14B / 32B models; optimize multi-token prefill (SME + Metal simdgroup_matrix).
+7. **M6 (Training — research)** — Backward-pass kernels, AdamW, bf16/fp16 experiments.
 
 ## Success criteria
-Logits match llama.cpp within tolerance; decode tokens/s ≥ llama.cpp CPU backend on at least one quantization format.
+- **Correctness:** All asm and Metal kernels match double-precision reference within tolerance; 0.8B model logits match `llama.cpp`.
+- **Clarity:** Reproducible side-by-side benchmark table for 0.8B (C vs ARM64 asm vs Metal GPU vs `llama.cpp`) guiding which backend owns which op when scaling to larger models.

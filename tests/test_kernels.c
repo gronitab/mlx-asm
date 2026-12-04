@@ -1,0 +1,223 @@
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "../src/kernels.h"
+
+static float *alloc_random_f32(size_t n, unsigned seed)
+{
+    float *p = malloc((n ? n : 1) * sizeof(float));
+    srand(seed);
+    for (size_t i = 0; i < n; i++) {
+        p[i] = ((float)rand() / (float)RAND_MAX - 0.5f) * 2.0f;
+    }
+    return p;
+}
+
+static float max_abs_diff(const float *a, const float *b, size_t n)
+{
+    float m = 0.0f;
+    for (size_t i = 0; i < n; i++) {
+        float d = fabsf(a[i] - b[i]);
+        if (d > m) m = d;
+    }
+    return m;
+}
+
+static int test_matvec_f32(void)
+{
+    const size_t shapes[][2] = {
+        {1, 1}, {3, 5}, {4, 8}, {7, 19}, {16, 33}, {65, 131}, {1024, 1024}
+    };
+    int failures = 0;
+    for (size_t k = 0; k < sizeof(shapes) / sizeof(shapes[0]); k++) {
+        size_t rows = shapes[k][0];
+        size_t cols = shapes[k][1];
+        float *W = alloc_random_f32(rows * cols, 10 + (unsigned)k);
+        float *x = alloc_random_f32(cols, 100 + (unsigned)k);
+        float *ref = calloc(rows, sizeof(float));
+        float *got = calloc(rows, sizeof(float));
+        float *got_mt = calloc(rows, sizeof(float));
+
+        ref_matvec_f32(ref, W, x, rows, cols);
+        ai_matvec_f32(got, W, x, rows, cols);
+        ai_matvec_f32_mt(got_mt, W, x, rows, cols, 4);
+
+        float tol = 1e-4f * (float)(cols + 1);
+        float d1 = max_abs_diff(ref, got, rows);
+        float d2 = max_abs_diff(ref, got_mt, rows);
+        int ok = (d1 <= tol) && (d2 <= tol);
+        printf("matvec_f32  %4zux%-4zu  max_diff=%.2e  mt_diff=%.2e  %s\n",
+               rows, cols, d1, d2, ok ? "ok" : "FAIL");
+        failures += !ok;
+
+        free(W); free(x); free(ref); free(got); free(got_mt);
+    }
+    return failures;
+}
+
+static int test_matvec_q8_0(void)
+{
+    const size_t shapes[][2] = {
+        {1, 32}, {3, 64}, {4, 32}, {7, 128}, {65, 256}, {1024, 1024}
+    };
+    int failures = 0;
+    for (size_t k = 0; k < sizeof(shapes) / sizeof(shapes[0]); k++) {
+        size_t rows = shapes[k][0];
+        size_t cols = shapes[k][1];
+        size_t nb = cols / AI_QK8_0;
+
+        float *Wf = alloc_random_f32(rows * cols, 200 + (unsigned)k);
+        float *xf = alloc_random_f32(cols, 300 + (unsigned)k);
+        ai_block_q8_0 *Wq = malloc(rows * nb * sizeof(ai_block_q8_0));
+        ai_block_q8_0 *xq = malloc(nb * sizeof(ai_block_q8_0));
+        ai_quantize_q8_0(Wf, Wq, rows * cols);
+        ai_quantize_q8_0(xf, xq, cols);
+
+        float *ref = calloc(rows, sizeof(float));
+        float *got = calloc(rows, sizeof(float));
+        float *got_mt = calloc(rows, sizeof(float));
+
+        ref_matvec_q8_0(ref, Wq, xq, rows, nb);
+        ai_matvec_q8_0(got, Wq, xq, rows, nb);
+        ai_matvec_q8_0_mt(got_mt, Wq, xq, rows, nb, 4);
+
+        float tol = 1e-4f * (float)(cols + 1);
+        float d1 = max_abs_diff(ref, got, rows);
+        float d2 = max_abs_diff(ref, got_mt, rows);
+        int ok = (d1 <= tol) && (d2 <= tol);
+        printf("matvec_q8_0 %4zux%-4zu  max_diff=%.2e  mt_diff=%.2e  %s\n",
+               rows, cols, d1, d2, ok ? "ok" : "FAIL");
+        failures += !ok;
+
+        free(Wf); free(xf); free(Wq); free(xq); free(ref); free(got); free(got_mt);
+    }
+    return failures;
+}
+
+static int test_rmsnorm_f32(void)
+{
+    const size_t sizes[] = {1, 3, 4, 15, 16, 33, 128, 1024, 3072};
+    int failures = 0;
+    for (size_t k = 0; k < sizeof(sizes) / sizeof(sizes[0]); k++) {
+        size_t n = sizes[k];
+        float *x = alloc_random_f32(n, 400 + (unsigned)k);
+        float *w = alloc_random_f32(n, 500 + (unsigned)k);
+        float *ref = calloc(n, sizeof(float));
+        float *got = calloc(n, sizeof(float));
+
+        ref_rmsnorm_f32(ref, x, w, n, 1e-6f);
+        ai_rmsnorm_f32(got, x, w, n, 1e-6f);
+
+        float d = max_abs_diff(ref, got, n);
+        int ok = d <= 1e-4f;
+        printf("rmsnorm_f32 n=%-6zu  max_diff=%.2e  %s\n", n, d, ok ? "ok" : "FAIL");
+        failures += !ok;
+
+        free(x); free(w); free(ref); free(got);
+    }
+    return failures;
+}
+
+#ifdef AI_HAS_METAL
+static int test_metal_kernels(void)
+{
+    ai_metal_ctx *ctx = ai_metal_init("src/metal/kernels.metal");
+    if (!ctx) {
+        printf("metal: init FAILED\n");
+        return 1;
+    }
+    printf("metal device: %s\n", ai_metal_device_name(ctx));
+    int failures = 0;
+
+    /* 1. Metal matvec_f32 (both multiple-of-4 and odd sizes) */
+    const size_t f32_shapes[][2] = {{7, 19}, {65, 128}, {1024, 1024}};
+    for (size_t k = 0; k < 3; k++) {
+        size_t rows = f32_shapes[k][0], cols = f32_shapes[k][1];
+        ai_metal_buf *bW = ai_metal_buf_alloc(ctx, rows * cols * sizeof(float));
+        ai_metal_buf *bx = ai_metal_buf_alloc(ctx, cols * sizeof(float));
+        ai_metal_buf *by = ai_metal_buf_alloc(ctx, rows * sizeof(float));
+        float *W = ai_metal_buf_ptr(bW);
+        float *x = ai_metal_buf_ptr(bx);
+        float *y = ai_metal_buf_ptr(by);
+        float *ref = calloc(rows, sizeof(float));
+
+        srand(600 + (unsigned)k);
+        for (size_t i = 0; i < rows * cols; i++) W[i] = ((float)rand() / RAND_MAX - 0.5f) * 2.0f;
+        for (size_t i = 0; i < cols; i++) x[i] = ((float)rand() / RAND_MAX - 0.5f) * 2.0f;
+
+        ref_matvec_f32(ref, W, x, rows, cols);
+        int rc = ai_metal_matvec_f32(ctx, by, bW, bx, rows, cols, NULL);
+        float d = max_abs_diff(ref, y, rows);
+        int ok = (rc == 0) && (d <= 1e-3f * (float)(cols + 1));
+        printf("metal_f32   %4zux%-4zu  max_diff=%.2e  %s\n", rows, cols, d, ok ? "ok" : "FAIL");
+        failures += !ok;
+
+        free(ref);
+        ai_metal_buf_free(bW); ai_metal_buf_free(bx); ai_metal_buf_free(by);
+    }
+
+    /* 2. Metal matvec_q8_0 */
+    {
+        size_t rows = 1024, cols = 1024, nb = cols / AI_QK8_0;
+        float *Wf = alloc_random_f32(rows * cols, 701);
+        float *xf = alloc_random_f32(cols, 702);
+        ai_metal_buf *bW = ai_metal_buf_alloc(ctx, rows * nb * sizeof(ai_block_q8_0));
+        ai_metal_buf *bx = ai_metal_buf_alloc(ctx, nb * sizeof(ai_block_q8_0));
+        ai_metal_buf *by = ai_metal_buf_alloc(ctx, rows * sizeof(float));
+        ai_quantize_q8_0(Wf, ai_metal_buf_ptr(bW), rows * cols);
+        ai_quantize_q8_0(xf, ai_metal_buf_ptr(bx), cols);
+
+        float *ref = calloc(rows, sizeof(float));
+        ref_matvec_q8_0(ref, ai_metal_buf_ptr(bW), ai_metal_buf_ptr(bx), rows, nb);
+        int rc = ai_metal_matvec_q8_0(ctx, by, bW, bx, rows, nb, NULL);
+        float d = max_abs_diff(ref, ai_metal_buf_ptr(by), rows);
+        int ok = (rc == 0) && (d <= 1e-3f * (float)(cols + 1));
+        printf("metal_q8_0  %4zux%-4zu  max_diff=%.2e  %s\n", rows, cols, d, ok ? "ok" : "FAIL");
+        failures += !ok;
+
+        free(Wf); free(xf); free(ref);
+        ai_metal_buf_free(bW); ai_metal_buf_free(bx); ai_metal_buf_free(by);
+    }
+
+    /* 3. Metal rmsnorm_f32 */
+    {
+        size_t n = 1024;
+        ai_metal_buf *bx = ai_metal_buf_alloc(ctx, n * sizeof(float));
+        ai_metal_buf *bw = ai_metal_buf_alloc(ctx, n * sizeof(float));
+        ai_metal_buf *bo = ai_metal_buf_alloc(ctx, n * sizeof(float));
+        float *x = ai_metal_buf_ptr(bx), *w = ai_metal_buf_ptr(bw), *o = ai_metal_buf_ptr(bo);
+        float *ref = calloc(n, sizeof(float));
+        srand(800);
+        for (size_t i = 0; i < n; i++) {
+            x[i] = ((float)rand() / RAND_MAX - 0.5f) * 2.0f;
+            w[i] = ((float)rand() / RAND_MAX - 0.5f) * 2.0f;
+        }
+        ref_rmsnorm_f32(ref, x, w, n, 1e-6f);
+        int rc = ai_metal_rmsnorm_f32(ctx, bo, bx, bw, n, 1e-6f, NULL);
+        float d = max_abs_diff(ref, o, n);
+        int ok = (rc == 0) && (d <= 1e-4f);
+        printf("metal_rms   n=%-6zu  max_diff=%.2e  %s\n", n, d, ok ? "ok" : "FAIL");
+        failures += !ok;
+
+        free(ref);
+        ai_metal_buf_free(bx); ai_metal_buf_free(bw); ai_metal_buf_free(bo);
+    }
+
+    ai_metal_free(ctx);
+    return failures;
+}
+#endif
+
+int main(void)
+{
+    int failures = 0;
+    failures += test_matvec_f32();
+    failures += test_matvec_q8_0();
+    failures += test_rmsnorm_f32();
+#ifdef AI_HAS_METAL
+    failures += test_metal_kernels();
+#endif
+    printf("\n%s (%d failures)\n", failures ? "FAILED" : "ALL PASSED", failures);
+    return failures ? 1 : 0;
+}
