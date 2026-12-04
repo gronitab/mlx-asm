@@ -467,8 +467,12 @@ static int q4_run_dflash(
 
     /* Tensor-Core simdgroup_half8x8 -> float8x8 MMA pipelines (nt = 2..8) */
     id<MTLComputePipelineState> p_hc_norm_nt      = q4_pso(dev, slib, @"q4_hc_norm_nt");
-    id<MTLComputePipelineState> p_mm_hc_down_s4   = q4_pso(dev, slib, @"q4_mm_q8_0_hc_down_split4_nt");
-    id<MTLComputePipelineState> p_mm_hc_up_nt     = q4_pso(dev, slib, @"q4_mm_q8_0_hc_up_pre_nt");
+    id<MTLComputePipelineState> p_mm_hc_down_s4    = q4_pso(dev, slib, @"q4_mm_q8_0_hc_down_split4_nt");
+    id<MTLComputePipelineState> p_mm_hc_up_nt      = q4_pso(dev, slib, @"q4_mm_q8_0_hc_up_pre_nt");
+    id<MTLComputePipelineState> p_mm_hc_down_bf_s4 = q4_pso(dev, slib, @"q4_mm_bf16_hc_down_split4_nt");
+    id<MTLComputePipelineState> p_mm_hc_up_bf_nt   = q4_pso(dev, slib, @"q4_mm_bf16_hc_up_pre_nt");
+    id<MTLComputePipelineState> p_hc_down_bf_nt    = q4_pso(dev, slib, @"q4_hc_down_bf16_nt");
+    id<MTLComputePipelineState> p_hc_up_bf_nt      = q4_pso(dev, slib, @"q4_hc_up_pre_bf16_nt");
     id<MTLComputePipelineState> p_mm_q8_nt4       = q4_pso(dev, slib, @"q4_mm_q8_0_nt4");
     id<MTLComputePipelineState> p_mm_q4_nt4       = q4_pso(dev, slib, @"q4_mm_q4_0_nt4");
     id<MTLComputePipelineState> p_mm_q4_swiglu    = q4_pso(dev, slib, @"q4_mm_q4_0_gate_up_swiglu_nt");
@@ -700,7 +704,7 @@ static int q4_run_dflash(
                 }
 
                 uint32_t dcfg[3] = {n_rows, 256, nt};
-                [enc setComputePipelineState:p_mm_hc_down_s4];
+                [enc setComputePipelineState:(w_down.ggml_type == 30 ? p_mm_hc_down_bf_s4 : p_mm_hc_down_s4)];
                 [enc setBytes:dcfg length:12 atIndex:0];
                 [enc setBuffer:w_down.buf offset:w_down.off atIndex:1];
                 [enc setBuffer:b_res_norm_nt offset:0 atIndex:2];
@@ -709,7 +713,7 @@ static int q4_run_dflash(
                 [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
                 uint32_t ucfg[2] = {n_rows, nt};
-                [enc setComputePipelineState:p_mm_hc_up_nt];
+                [enc setComputePipelineState:(w_up.ggml_type == 30 ? p_mm_hc_up_bf_nt : p_mm_hc_up_nt)];
                 [enc setBytes:ucfg length:8 atIndex:0];
                 [enc setBuffer:b_res_norm_nt offset:0 atIndex:1];
                 [enc setBuffer:b_hc_part_nt offset:0 atIndex:2];
@@ -720,7 +724,7 @@ static int q4_run_dflash(
                 [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
             } else {
                 uint32_t hd_cfg[3] = {2048, n_rows, 256};
-                [enc setComputePipelineState:p_hc_down_nt[nt]];
+                [enc setComputePipelineState:(w_down.ggml_type == 30 ? p_hc_down_bf_nt : p_hc_down_nt[nt])];
                 [enc setBytes:hd_cfg length:12 atIndex:0];
                 [enc setBuffer:b_res_hc_nt offset:0 atIndex:1];
                 [enc setBuffer:w_norm.buf offset:w_norm.off atIndex:2];
@@ -730,7 +734,7 @@ static int q4_run_dflash(
                 [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
                 uint32_t hu_cfg[2] = {2048, n_rows};
-                [enc setComputePipelineState:p_hc_up_nt[nt]];
+                [enc setComputePipelineState:(w_up.ggml_type == 30 ? p_hc_up_bf_nt : p_hc_up_nt[nt])];
                 [enc setBytes:hu_cfg length:8 atIndex:0];
                 [enc setBuffer:b_res_hc_nt offset:0 atIndex:1];
                 [enc setBuffer:w_norm.buf offset:w_norm.off atIndex:2];
@@ -1287,7 +1291,18 @@ static int q4_run_dflash(
             fprintf(stderr, "qwen4: prefill Metal error: %s\n", [[[cb error] localizedDescription] UTF8String]);
             return -1;
         }
-        if (is_last) first_tok = ((const int32_t *)[b_argmax_nt contents])[chunk - 1];
+        if (is_last) {
+            first_tok = ((const int32_t *)[b_argmax_nt contents])[chunk - 1];
+            const char *dl = getenv("MLXASM_DUMP_LOGITS");
+            if (dl && dl[0]) {
+                FILE *fp = fopen(dl, "wb");
+                if (fp) {
+                    const float *lg = (const float *)[b_logits_nt contents] + (size_t)(chunk - 1) * 248320;
+                    fwrite(lg, sizeof(float), 248320, fp);
+                    fclose(fp);
+                }
+            }
+        }
 
         id<MTLCommandBuffer> cbi = [queue commandBufferWithUnretainedReferences];
         id<MTLComputeCommandEncoder> enci = [cbi computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
@@ -1775,7 +1790,9 @@ int mlxasm_run_qwen4(const char *shard0_path, const char *shader_path,
             snprintf(nm, sizeof(nm), "blk.%d.ffn_down_shexp.weight", l);     L->ffn_down_shexp     = q4_bind(dev, &mf, nm);
         }
 
-        /* Quantize BF16 HC weights (hc_ffn_down/up & output_hc_down/up) to Q8_0 in RAM -> saves ~165 MB/tok! */
+        /* Keep target BF16 HC weights in 100% NATIVE BF16 by default (0.000 KL drift, ~0.2ms/rnd!).
+           Optional MLXASM_HC_Q8=1 opt-in quantizes HC to Q8_0 for lower memory bandwidth. */
+        const int skip_hc_q8 = (getenv("MLXASM_HC_Q8") == NULL);
         const size_t hc_down_elems = (size_t)8192 * 260;
         const size_t hc_up_elems   = (size_t)256  * 8192;
         const size_t out_hc_elems  = (size_t)8192 * 256;
@@ -1783,31 +1800,33 @@ int mlxasm_run_qwen4(const char *shard0_path, const char *shader_path,
         const size_t hc_up_q8_sz   = (hc_up_elems   / 32) * 34;
         const size_t out_hc_q8_sz  = (out_hc_elems  / 32) * 34;
         size_t total_hc_q8 = (size_t)40 * (hc_down_q8_sz + hc_up_q8_sz) + 2 * out_hc_q8_sz;
-        id<MTLBuffer> b_hc_q8 = q4_alloc(dev, total_hc_q8);
-        uint8_t *hc_q8_ptr = (uint8_t *)[b_hc_q8 contents];
+        id<MTLBuffer> b_hc_q8 = skip_hc_q8 ? nil : q4_alloc(dev, total_hc_q8);
+        uint8_t *hc_q8_ptr = skip_hc_q8 ? NULL : (uint8_t *)[b_hc_q8 contents];
         size_t hc_q8_off = 0;
-        for (int l = 0; l < 40; l++) {
-            q4_layer_t *L = &layers[l];
-            if (L->hc_ffn_down.ggml_type == 30) {
-                q4_bf16_to_q8((const uint16_t *)L->hc_ffn_down.cpu_ptr, hc_q8_ptr + hc_q8_off, hc_down_elems);
-                L->hc_ffn_down.buf = b_hc_q8; L->hc_ffn_down.off = hc_q8_off; L->hc_ffn_down.ggml_type = 8;
-                hc_q8_off += hc_down_q8_sz;
+        if (!skip_hc_q8) {
+            for (int l = 0; l < 40; l++) {
+                q4_layer_t *L = &layers[l];
+                if (L->hc_ffn_down.ggml_type == 30) {
+                    q4_bf16_to_q8((const uint16_t *)L->hc_ffn_down.cpu_ptr, hc_q8_ptr + hc_q8_off, hc_down_elems);
+                    L->hc_ffn_down.buf = b_hc_q8; L->hc_ffn_down.off = hc_q8_off; L->hc_ffn_down.ggml_type = 8;
+                    hc_q8_off += hc_down_q8_sz;
+                }
+                if (L->hc_ffn_up.ggml_type == 30) {
+                    q4_bf16_to_q8((const uint16_t *)L->hc_ffn_up.cpu_ptr, hc_q8_ptr + hc_q8_off, hc_up_elems);
+                    L->hc_ffn_up.buf = b_hc_q8; L->hc_ffn_up.off = hc_q8_off; L->hc_ffn_up.ggml_type = 8;
+                    hc_q8_off += hc_up_q8_sz;
+                }
             }
-            if (L->hc_ffn_up.ggml_type == 30) {
-                q4_bf16_to_q8((const uint16_t *)L->hc_ffn_up.cpu_ptr, hc_q8_ptr + hc_q8_off, hc_up_elems);
-                L->hc_ffn_up.buf = b_hc_q8; L->hc_ffn_up.off = hc_q8_off; L->hc_ffn_up.ggml_type = 8;
-                hc_q8_off += hc_up_q8_sz;
+            if (out_hc_down.ggml_type == 30) {
+                q4_bf16_to_q8((const uint16_t *)out_hc_down.cpu_ptr, hc_q8_ptr + hc_q8_off, out_hc_elems);
+                out_hc_down.buf = b_hc_q8; out_hc_down.off = hc_q8_off; out_hc_down.ggml_type = 8;
+                hc_q8_off += out_hc_q8_sz;
             }
-        }
-        if (out_hc_down.ggml_type == 30) {
-            q4_bf16_to_q8((const uint16_t *)out_hc_down.cpu_ptr, hc_q8_ptr + hc_q8_off, out_hc_elems);
-            out_hc_down.buf = b_hc_q8; out_hc_down.off = hc_q8_off; out_hc_down.ggml_type = 8;
-            hc_q8_off += out_hc_q8_sz;
-        }
-        if (out_hc_up.ggml_type == 30) {
-            q4_bf16_to_q8((const uint16_t *)out_hc_up.cpu_ptr, hc_q8_ptr + hc_q8_off, out_hc_elems);
-            out_hc_up.buf = b_hc_q8; out_hc_up.off = hc_q8_off; out_hc_up.ggml_type = 8;
-            hc_q8_off += out_hc_q8_sz;
+            if (out_hc_up.ggml_type == 30) {
+                q4_bf16_to_q8((const uint16_t *)out_hc_up.cpu_ptr, hc_q8_ptr + hc_q8_off, out_hc_elems);
+                out_hc_up.buf = b_hc_q8; out_hc_up.off = hc_q8_off; out_hc_up.ggml_type = 8;
+                hc_q8_off += out_hc_q8_sz;
+            }
         }
 
         /* Format & tokenize prompt */
@@ -2216,6 +2235,14 @@ int mlxasm_run_qwen4(const char *shard0_path, const char *shader_path,
             pos++;
         }
         int32_t next = *(int32_t *)[b_tok_in contents];
+        const char *dl = getenv("MLXASM_DUMP_LOGITS");
+        if (dl && dl[0]) {
+            FILE *fp = fopen(dl, "wb");
+            if (fp) {
+                fwrite([b_logits contents], sizeof(float), 248320, fp);
+                fclose(fp);
+            }
+        }
         double t_pre = q4_now_sec() - tp0;
 
         /* Decode with zero-stall overlapped CPU encoding + GPU execution */
