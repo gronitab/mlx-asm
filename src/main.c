@@ -119,6 +119,8 @@ static void usage(const char *prog)
         "  -n <tokens>     Max new tokens (default: 48)\n"
         "  --backend <B>   ref | cvec | asm | metal (default: asm)\n"
         "  --threads <N>   CPU threads for asm backend (default: 4)\n"
+        "  --draft <path>  Optional DFlash2 Q8_0 draft GGUF for speculative decode\n"
+        "  --draft-n <N>   Draft tokens per step (1..7, default: 7)\n"
         "  --raw           Do not wrap prompt in Qwen3 chat template\n"
         "  --compare       Run side-by-side comparison across all backends\n",
         prog);
@@ -132,6 +134,8 @@ int main(int argc, char **argv)
     }
     const char *model_path = argv[1];
     const char *prompt = "Explain why assembly language is fast in two short sentences.";
+    const char *draft_path = NULL;
+    int n_draft = 7;
     int max_new = 48;
     int threads = 4;
     int raw = 0;
@@ -145,6 +149,10 @@ int main(int argc, char **argv)
             max_new = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) {
             threads = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--draft") == 0 && i + 1 < argc) {
+            draft_path = argv[++i];
+        } else if (strcmp(argv[i], "--draft-n") == 0 && i + 1 < argc) {
+            n_draft = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--raw") == 0) {
             raw = 1;
         } else if (strcmp(argv[i], "--compare") == 0) {
@@ -169,8 +177,12 @@ int main(int argc, char **argv)
 #ifdef AI_HAS_METAL
     if (strcmp(g.arch, "qwen4exp") == 0) {
         gguf_close(&g);
-        return mlxasm_run_qwen4(model_path, "src/metal/qwen4.metal", prompt, max_new, raw) == 0 ? 0 : 1;
+        return mlxasm_run_qwen4(model_path, "src/metal/qwen4.metal", "src/metal/qwen4_spec.metal",
+                                draft_path, n_draft, prompt, max_new, raw) == 0 ? 0 : 1;
     }
+#else
+    (void)draft_path;
+    (void)n_draft;
 #endif
 
     ai_tokenizer_t tok;
