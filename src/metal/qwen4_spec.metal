@@ -859,7 +859,7 @@ kernel void q4_gdn_ba_gates_nt(
     }
 }
 
-/* Batched GDN conv1d + SiLU + L2 norm, recording 11-slot conv_win for exact rollback */
+/* Fast 128-thread/TG GDN conv1d + SiLU + L2 norm (1 dim/thread -> 4x higher occupancy!) */
 kernel void q4_conv_step_l2_nt(
     constant     uint   &nt         [[buffer(0)]],
     device const float  *qkvz       [[buffer(1)]],
@@ -868,38 +868,33 @@ kernel void q4_conv_step_l2_nt(
     device       float  *conv_win   [[buffer(4)]],
     device       float  *out        [[buffer(5)]],
     uint   head                     [[threadgroup_position_in_grid]],
+    ushort tid                      [[thread_index_in_threadgroup]],
+    ushort simd                     [[simdgroup_index_in_threadgroup]],
     ushort lane                     [[thread_index_in_simdgroup]])
 {
     if (head >= 64) return;
-    uint c0 = head * 128 + lane * 4;
-    float hist[4][3];
-    for (uint k = 0; k < 4; ++k) {
-        uint c = c0 + k;
-        hist[k][0] = conv_state[3 * c + 0];
-        hist[k][1] = conv_state[3 * c + 1];
-        hist[k][2] = conv_state[3 * c + 2];
-        conv_win[ulong(c) * 11 + 0] = hist[k][0];
-        conv_win[ulong(c) * 11 + 1] = hist[k][1];
-        conv_win[ulong(c) * 11 + 2] = hist[k][2];
-    }
+    uint c = head * 128 + tid;
+    float h0 = conv_state[3 * c + 0];
+    float h1 = conv_state[3 * c + 1];
+    float h2 = conv_state[3 * c + 2];
+    float4 wc = w[c];
+    conv_win[ulong(c) * 11 + 0] = h0;
+    conv_win[ulong(c) * 11 + 1] = h1;
+    conv_win[ulong(c) * 11 + 2] = h2;
+    threadgroup float ps[4];
     for (uint t = 0; t < nt; ++t) {
-        float4 vals;
-        for (uint k = 0; k < 4; ++k) {
-            uint c = c0 + k;
-            float cur_v = qkvz[ulong(t) * 12288 + c];
-            conv_win[ulong(c) * 11 + 3 + t] = cur_v;
-            float4 win = float4(hist[k][0], hist[k][1], hist[k][2], cur_v);
-            float v = dot(win, w[c]);
-            vals[k] = v / (1.0f + exp(-v));
-            hist[k][0] = hist[k][1];
-            hist[k][1] = hist[k][2];
-            hist[k][2] = cur_v;
-        }
+        float cur_v = qkvz[ulong(t) * 12288 + c];
+        conv_win[ulong(c) * 11 + 3 + t] = cur_v;
+        float v = dot(float4(h0, h1, h2, cur_v), wc);
+        float val = v / (1.0f + exp(-v));
+        h0 = h1; h1 = h2; h2 = cur_v;
         if (head < 32) {
-            float sq = simd_sum(dot(vals, vals));
-            vals *= rsqrt(sq + 1e-6f);
+            float sq = simd_sum(val * val);
+            if (lane == 0) ps[simd] = sq;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            val *= rsqrt((ps[0] + ps[1] + ps[2] + ps[3]) + 1e-6f);
         }
-        *(device float4 *)(out + ulong(t) * 8192 + c0) = vals;
+        out[ulong(t) * 8192 + c] = val;
     }
 }
 
@@ -1506,6 +1501,112 @@ kernel void q4_moe_down_dedup_par_q8(
     }
 }
 
+/* Fused L2 Reduce of 9 MoE slots + 4-Stream HC Post Residual + Next-Layer HC RMSNorm!
+   Eliminates 40 q4_hc_norm_nt dispatches + 40 serial barriers + 40 full res_hc memory passes!
+   Grid: (4, nt, 1) x 128 threads (1 TG per (stream c, token t)) */
+kernel void q4_moe_down_reduce_hc_post_norm_nt(
+    constant     uint   &next_n_rows [[buffer(0)]],
+    device const float4 *moe_out     [[buffer(1)]],
+    device const float  *down        [[buffer(2)]],
+    device const float4 *next_w_norm [[buffer(3)]],
+    device       float4 *res_hc      [[buffer(4)]],
+    device       float4 *out_norm    [[buffer(5)]],
+    device       float  *next_down   [[buffer(6)]],
+    uint2  tgpig                     [[threadgroup_position_in_grid]],
+    ushort tid                       [[thread_index_in_threadgroup]],
+    ushort simd                      [[simdgroup_index_in_threadgroup]],
+    ushort lane                      [[thread_index_in_simdgroup]])
+{
+    uint c = tgpig.x, t = tgpig.y;
+    float p = 2.0f / (1.0f + exp(-down[ulong(t) * 268 + 256 + c]));
+    device const float4 *mb = moe_out + ulong(t) * 9 * 512;
+    device       float4 *rh = res_hc  + (ulong(t) * 4 + c) * 512;
+    device const float4 *nw = next_w_norm + c * 512;
+    device       float4 *on = out_norm + (ulong(t) * 4 + c) * 512;
+
+    float sq = 0.0f;
+    float4 vals[4];
+    #pragma unroll
+    for (uint k = 0; k < 4; ++k) {
+        uint i = k * 128 + tid;
+        float4 s = mb[0 * 512 + i] + mb[1 * 512 + i] + mb[2 * 512 + i]
+                 + mb[3 * 512 + i] + mb[4 * 512 + i] + mb[5 * 512 + i]
+                 + mb[6 * 512 + i] + mb[7 * 512 + i] + mb[8 * 512 + i];
+        float4 v = rh[i] + s * p;
+        rh[i] = v;
+        vals[k] = v;
+        sq += dot(v, v);
+    }
+    sq = simd_sum(sq);
+    threadgroup float ps[4];
+    if (lane == 0) ps[simd] = sq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = rsqrt((ps[0] + ps[1] + ps[2] + ps[3]) / 2048.0f + 1e-6f);
+    if (tid == 0) next_down[ulong(t) * 268 + next_n_rows + c] = inv;
+    #pragma unroll
+    for (uint k = 0; k < 4; ++k) {
+        uint i = k * 128 + tid;
+        on[i] = vals[k] * inv * nw[i];
+    }
+}
+
+/* Tensor-Core MMA Q4_0 Fused Gate+Up+SwiGLU for DFlash2 5-layer FFN (eliminates 5 barriers + ffn_g/u buffers!)
+   Grid: (ceil(n/16), 1, 1) x 256 threads (16 rows of gate + 16 rows of up per TG) */
+kernel void q4_mm_q4_0_gate_up_swiglu_nt(
+    constant     uint       *cfg    [[buffer(0)]],
+    device const block_q4_0 *w_gate [[buffer(1)]],
+    device const block_q4_0 *w_up   [[buffer(2)]],
+    device const float      *x      [[buffer(3)]],
+    device       float      *y      [[buffer(4)]],
+    uint   tgpig                    [[threadgroup_position_in_grid]],
+    ushort tid                      [[thread_index_in_threadgroup]],
+    ushort sgitg                    [[simdgroup_index_in_threadgroup]],
+    ushort tiisg                    [[thread_index_in_simdgroup]])
+{
+    uint k = cfg[0], n = cfg[1], nt = cfg[2];
+    uint nb = k / 32, nch = k / 64;
+    ushort fm = mma_fm(tiisg), fn = mma_fn(tiisg);
+    uint r0 = tgpig * 16;
+    device const block_q4_0 *wg0 = w_gate + ulong(min(r0 +     fm, n - 1)) * nb;
+    device const block_q4_0 *wg1 = w_gate + ulong(min(r0 + 8 + fm, n - 1)) * nb;
+    device const block_q4_0 *wu0 = w_up   + ulong(min(r0 +     fm, n - 1)) * nb;
+    device const block_q4_0 *wu1 = w_up   + ulong(min(r0 + 8 + fm, n - 1)) * nb;
+    simdgroup_float8x8 mcg0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 mcg1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 mcu0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 mcu1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    for (uint g = sgitg; g < nch; g += 8) {
+        simdgroup_half8x8 mb[8];
+        load_mb64_h(x, k, nt, g, fm, fn, mb);
+        half wv[16];
+        dequant16_q4_0_h(wg0, g, fn, wv); mma16_accum(wv, mb, mcg0);
+        dequant16_q4_0_h(wg1, g, fn, wv); mma16_accum(wv, mb, mcg1);
+        dequant16_q4_0_h(wu0, g, fn, wv); mma16_accum(wv, mb, mcu0);
+        dequant16_q4_0_h(wu1, g, fn, wv); mma16_accum(wv, mb, mcu1);
+    }
+    threadgroup float rg[8 * 128], ru[8 * 128];
+    rg[(sgitg * 2 + 0) * 64 + 2 * tiisg + 0] = mcg0.thread_elements()[0];
+    rg[(sgitg * 2 + 0) * 64 + 2 * tiisg + 1] = mcg0.thread_elements()[1];
+    rg[(sgitg * 2 + 1) * 64 + 2 * tiisg + 0] = mcg1.thread_elements()[0];
+    rg[(sgitg * 2 + 1) * 64 + 2 * tiisg + 1] = mcg1.thread_elements()[1];
+    ru[(sgitg * 2 + 0) * 64 + 2 * tiisg + 0] = mcu0.thread_elements()[0];
+    ru[(sgitg * 2 + 0) * 64 + 2 * tiisg + 1] = mcu0.thread_elements()[1];
+    ru[(sgitg * 2 + 1) * 64 + 2 * tiisg + 0] = mcu1.thread_elements()[0];
+    ru[(sgitg * 2 + 1) * 64 + 2 * tiisg + 1] = mcu1.thread_elements()[1];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 128) {
+        float gv = 0.0f, uv = 0.0f;
+        #pragma unroll
+        for (uint sg = 0; sg < 8; ++sg) { gv += rg[sg * 128 + tid]; uv += ru[sg * 128 + tid]; }
+        uint tr = tid >> 6;
+        ushort l = (tid & 63) >> 1;
+        ushort e = tid & 1;
+        uint row = r0 + tr * 8 + mma_fm(l);
+        uint tok = mma_fn(l) + e;
+        if (row < n && tok < nt) y[ulong(tok) * n + row] = (gv / (1.0f + exp(-gv))) * uv;
+    }
+}
+
 /* L2 Reduce of 9 MoE slots + Fused 4-Stream HC Post Residual (grid = (16, nt, 1) x 128 threads) */
 kernel void q4_moe_down_reduce_hc_post_nt(
     device const float *moe_out [[buffer(0)]],
@@ -1835,6 +1936,8 @@ kernel void q4_add_nt(
     dst[off] = a[off] + b[off];
 }
 
+/* Single-Pass Register Top-2/Thread + 64-Chunk Top-16 Stage 1 (eliminates 16x DRAM rescans!)
+   Grid: (64, n_pred, 1) x 256 threads -> writes [n_pred, 64 * 16 = 1024] candidates */
 kernel void q4_df_top16_s1(
     constant     uint    &n_vocab [[buffer(0)]],
     device const float   *logits  [[buffer(1)]],
@@ -1846,20 +1949,24 @@ kernel void q4_df_top16_s1(
     ushort lane                   [[thread_index_in_simdgroup]])
 {
     uint chunk = tgpig.x, t = tgpig.y;
-    const uint n_chunks = 32;
+    const uint n_chunks = 64;
     uint csz = (n_vocab + n_chunks - 1) / n_chunks;
     uint beg = chunk * csz;
     uint end = min(n_vocab, beg + csz);
     device const float *lt = logits + ulong(t) * n_vocab;
 
-    float bv = -1e30f; int bi = -1;
+    /* ONE SINGLE DRAM PASS -> keep top-2 per thread in registers! */
+    float b0 = -1e30f, b1 = -1e30f;
+    int   i0 = -1,     i1 = -1;
     for (uint i = beg + tid; i < end; i += 256) {
         float v = lt[i];
-        if (v > bv) { bv = v; bi = (int)i; }
+        if (v > b0) { b1 = b0; i1 = i0; b0 = v; i0 = (int)i; }
+        else if (v > b1) { b1 = v; i1 = (int)i; }
     }
     threadgroup float tv[256];
     threadgroup int   ti[256];
-    tv[tid] = bv; ti[tid] = bi;
+    tv[tid] = b0; ti[tid] = i0;
+    uint popped = 0;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     threadgroup float pm[8];
@@ -1883,19 +1990,25 @@ kernel void q4_df_top16_s1(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (int(tid) == win_tid) {
-            int prev_id = ti[tid];
-            float prev_v = tv[tid];
-            float nv = -1e30f; int ni = -1;
-            for (uint i = beg + tid; i < end; i += 256) {
-                float v = lt[i];
-                if ((v < prev_v || (v == prev_v && (int)i > prev_id)) && v > nv) { nv = v; ni = (int)i; }
+            popped++;
+            if (popped == 1) {
+                tv[tid] = b1; ti[tid] = i1;
+            } else {
+                int prev_id = ti[tid];
+                float prev_v = tv[tid];
+                float nv = -1e30f; int ni = -1;
+                for (uint i = beg + tid; i < end; i += 256) {
+                    float v = lt[i];
+                    if ((v < prev_v || (v == prev_v && (int)i > prev_id)) && v > nv) { nv = v; ni = (int)i; }
+                }
+                tv[tid] = nv; ti[tid] = ni;
             }
-            tv[tid] = nv; ti[tid] = ni;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 
+/* Reduce 64 * 16 = 1024 candidates -> Top 16 (4 items/thread across 256 threads) */
 kernel void q4_df_top16_s2(
     device const int32_t *p_id [[buffer(0)]],
     device const float   *p_v  [[buffer(1)]],
@@ -1906,21 +2019,23 @@ kernel void q4_df_top16_s2(
     ushort simd                [[simdgroup_index_in_threadgroup]],
     ushort lane                [[thread_index_in_simdgroup]])
 {
-    device const int32_t *ids = p_id + ulong(t) * 512;
-    device const float   *vs  = p_v  + ulong(t) * 512;
-    float v0 = vs[tid], v1 = vs[tid + 256];
-    int   i0 = ids[tid], i1 = ids[tid + 256];
+    device const int32_t *ids = p_id + ulong(t) * 1024;
+    device const float   *vs  = p_v  + ulong(t) * 1024;
+    float v[4] = { vs[tid], vs[tid + 256], vs[tid + 512], vs[tid + 768] };
+    int   id[4] = { ids[tid], ids[tid + 256], ids[tid + 512], ids[tid + 768] };
     threadgroup float pm[8];
     threadgroup int   pi[8];
     threadgroup int   win_idx;
     for (uint k = 0; k < 16; ++k) {
-        float val = (v0 >= v1) ? v0 : v1;
-        int   idx = (v0 >= v1) ? int(tid) : int(tid + 256);
-        float smx = simd_max(val);
+        float bv = v[0]; int bj = 0;
+        #pragma unroll
+        for (int j = 1; j < 4; ++j) { if (v[j] > bv) { bv = v[j]; bj = j; } }
+        int idx = bj * 256 + int(tid);
+        float smx = simd_max(bv);
         if (lane == 0) { pm[simd] = -1e30f; pi[simd] = int(simd * 32); }
-        uint mask = uint((simd_vote::vote_t)simd_ballot(val == smx));
+        uint mask = uint((simd_vote::vote_t)simd_ballot(bv == smx));
         uint wl = mask ? ctz(mask) : 0;
-        if (lane == wl) { pm[simd] = val; pi[simd] = idx; }
+        if (lane == wl) { pm[simd] = bv; pi[simd] = idx; }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid == 0) {
             int best_s = 0; float best_v = pm[0];
@@ -1928,14 +2043,11 @@ kernel void q4_df_top16_s2(
             win_idx = pi[best_s];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (win_idx == int(tid)) {
-            o_id[ulong(t) * 16 + k] = i0;
-            o_v[ulong(t) * 16 + k]  = v0;
-            v0 = -1e30f;
-        } else if (win_idx == int(tid + 256)) {
-            o_id[ulong(t) * 16 + k] = i1;
-            o_v[ulong(t) * 16 + k]  = v1;
-            v1 = -1e30f;
+        if ((win_idx & 255) == int(tid)) {
+            int j = win_idx >> 8;
+            o_id[ulong(t) * 16 + k] = id[j];
+            o_v[ulong(t) * 16 + k]  = v[j];
+            v[j] = -1e30f;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
