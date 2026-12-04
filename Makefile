@@ -33,7 +33,7 @@ ifeq ($(UNAME_S),Darwin)
   CFLAGS += -DAI_HAS_METAL=1
   LDFLAGS += -framework Metal -framework Foundation
   METAL_OBJ := $(BUILD)/metal_backend.o
-  METAL_MODEL_OBJ := $(BUILD)/metal_model.o
+  METAL_MODEL_OBJ := $(BUILD)/metal_model.o $(BUILD)/qwen4_metal.o
 endif
 
 ASM_SRC := $(wildcard $(ARCH_DIR)/*.S)
@@ -66,6 +66,9 @@ $(BUILD)/metal_backend.o: src/metal/metal_backend.m src/kernels.h | $(BUILD)
 	$(CC) -O2 -fobjc-arc -DAI_HAS_METAL=1 -Isrc -c $< -o $@
 
 $(BUILD)/metal_model.o: src/metal/metal_model.m src/model.h src/kernels.h | $(BUILD)
+	$(CC) -O2 -fobjc-arc -DAI_HAS_METAL=1 -Isrc -c $< -o $@
+
+$(BUILD)/qwen4_metal.o: src/metal/qwen4_metal.m src/qwen4.h src/gguf.h src/kernels.h src/tokenizer.h | $(BUILD)
 	$(CC) -O2 -fobjc-arc -DAI_HAS_METAL=1 -Isrc -c $< -o $@
 
 $(BUILD)/gguf.o: src/gguf.c src/gguf.h src/kernels.h | $(BUILD)

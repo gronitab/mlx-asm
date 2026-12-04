@@ -6,6 +6,7 @@
 #include <time.h>
 #include "gguf.h"
 #include "model.h"
+#include "qwen4.h"
 #include "tokenizer.h"
 
 static double now_sec(void)
@@ -65,35 +66,38 @@ static int run_once(ai_model_t *m, const ai_tokenizer_t *tok,
     double gpu_dec_acc = 0.0;
     int32_t next;
 #ifdef AI_HAS_METAL
-    next = (backend == AI_BACKEND_METAL) ? ai_metal_model_last_argmax(m) : ai_argmax(logits, m->vocab_size);
-#else
-    next = ai_argmax(logits, m->vocab_size);
-#endif
-    char piece[256];
-
-    for (int step = 0; step < max_new; step++) {
-        if ((uint32_t)next == m->g->eos_id) break;
-        res->gen_tokens[res->n_gen++] = next;
+    if (backend == AI_BACKEND_METAL) {
+        next = ai_metal_model_last_argmax(m);
+        res->n_gen = ai_metal_model_generate(m, next, (uint32_t)n_prompt, max_new,
+                                             (int32_t)m->g->eos_id, res->gen_tokens, &gpu_dec_acc);
         if (stream) {
-            size_t plen = ai_tokenizer_decode_piece(tok, next, piece, sizeof(piece));
-            fwrite(piece, 1, plen, stdout);
+            char piece[256];
+            for (int s = 0; s < res->n_gen; s++) {
+                size_t plen = ai_tokenizer_decode_piece(tok, res->gen_tokens[s], piece, sizeof(piece));
+                fwrite(piece, 1, plen, stdout);
+            }
             fflush(stdout);
         }
-        if (step + 1 >= max_new) break;
-        uint32_t pos = (uint32_t)(n_prompt + (size_t)step);
-        if (pos >= m->max_seq) break;
-        logits = ai_model_forward(m, next, pos, backend, threads);
-        if (!logits) return -1;
-#ifdef AI_HAS_METAL
-        if (backend == AI_BACKEND_METAL) {
-            gpu_dec_acc += ai_metal_model_last_gpu_sec(m);
-            next = ai_metal_model_last_argmax(m);
-        } else {
+    } else
+#endif
+    {
+        next = ai_argmax(logits, m->vocab_size);
+        char piece[256];
+        for (int step = 0; step < max_new; step++) {
+            if ((uint32_t)next == m->g->eos_id) break;
+            res->gen_tokens[res->n_gen++] = next;
+            if (stream) {
+                size_t plen = ai_tokenizer_decode_piece(tok, next, piece, sizeof(piece));
+                fwrite(piece, 1, plen, stdout);
+                fflush(stdout);
+            }
+            if (step + 1 >= max_new) break;
+            uint32_t pos = (uint32_t)(n_prompt + (size_t)step);
+            if (pos >= m->max_seq) break;
+            logits = ai_model_forward(m, next, pos, backend, threads);
+            if (!logits) return -1;
             next = ai_argmax(logits, m->vocab_size);
         }
-#else
-        next = ai_argmax(logits, m->vocab_size);
-#endif
     }
     double t_dec = now_sec() - t_dec_start;
     int dec_steps = res->n_gen > 1 ? (res->n_gen - 1) : 1;
@@ -161,6 +165,13 @@ int main(int argc, char **argv)
     double t_load0 = now_sec();
     gguf_file_t g;
     if (gguf_open(&g, model_path) != 0) return 1;
+
+#ifdef AI_HAS_METAL
+    if (strcmp(g.arch, "qwen4exp") == 0) {
+        gguf_close(&g);
+        return mlxasm_run_qwen4(model_path, "src/metal/qwen4.metal", prompt, max_new, raw) == 0 ? 0 : 1;
+    }
+#endif
 
     ai_tokenizer_t tok;
     ai_tokenizer_init(&tok, &g);

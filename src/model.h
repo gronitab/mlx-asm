@@ -87,6 +87,9 @@ int ai_metal_model_init(ai_model_t *m, const char *shader_path);
 void ai_metal_model_free(ai_model_t *m);
 const float *ai_metal_model_forward(ai_model_t *m, int32_t token_id, uint32_t pos);
 const float *ai_metal_model_prefill(ai_model_t *m, const int32_t *tokens, size_t n_tokens, uint32_t pos0);
+/* Zero-sync GPU-autonomous decode: generates up to max_new tokens in pipelined chunks of 8 */
+int ai_metal_model_generate(ai_model_t *m, int32_t first_token, uint32_t pos0, int max_new,
+                            int32_t eos_id, int32_t *out_tokens, double *gpu_sec_total);
 const char *ai_metal_model_device_name(const ai_model_t *m);
 double ai_metal_model_last_gpu_sec(const ai_model_t *m);
 int32_t ai_metal_model_last_argmax(const ai_model_t *m);
