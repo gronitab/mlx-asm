@@ -695,8 +695,9 @@ kernel void q4_mm_bf16_hc_up_pre_nt(
     }
 }
 
-/* Native BF16 HC Down (FC_NT batched, fuses RMSNorm -> eliminates q4_hc_norm_nt + 80 barriers!) */
-kernel void q4_hc_down_bf16_nt(
+/* Native BF16 HC Down (compile-time template<NT> -> zero MAX_NT=16 register/SMEM waste!) */
+template<uint NT>
+kernel void q4_hc_down_bf16_t(
     constant     uint    *cfg    [[buffer(0)]],
     device const float4  *x      [[buffer(1)]],
     device const float4  *w_norm [[buffer(2)]],
@@ -713,18 +714,21 @@ kernel void q4_hc_down_bf16_nt(
     uint c = simd;
     device const float4  *nc = w_norm + c * n4;
     device const bfloat4 *w0 = w_down + ulong(row) * (4 * n4) + c * n4;
-    float sq[MAX_NT], acc[MAX_NT];
-    for (uint t = 0; t < FC_NT; ++t) { sq[t] = 0.0f; acc[t] = 0.0f; }
+    float sq[NT], acc[NT];
+    #pragma unroll
+    for (uint t = 0; t < NT; ++t) { sq[t] = 0.0f; acc[t] = 0.0f; }
     for (uint i = lane; i < n4; i += 32) {
         float4 wn = float4(w0[i]) * nc[i];
-        for (uint t = 0; t < FC_NT; ++t) {
+        #pragma unroll
+        for (uint t = 0; t < NT; ++t) {
             float4 xv = x[(ulong(t) * 4 + c) * n4 + i];
             sq[t]  += dot(xv, xv);
             acc[t] += dot(wn, xv);
         }
     }
-    threadgroup float part[MAX_NT][4];
-    for (uint t = 0; t < FC_NT; ++t) {
+    threadgroup float part[NT][4];
+    #pragma unroll
+    for (uint t = 0; t < NT; ++t) {
         float inv = rsqrt(simd_sum(sq[t]) / float(n_embd) + 1e-6f);
         float a   = simd_sum(acc[t]) * inv;
         if (lane == 0) {
@@ -733,15 +737,19 @@ kernel void q4_hc_down_bf16_nt(
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid < FC_NT) {
+    if (tid < NT) {
         uint t = tid;
         float v = 0.25f * (part[t][0] + part[t][1] + part[t][2] + part[t][3]);
         out[ulong(t) * 268 + row] = (row < n_lo) ? (v / (1.0f + exp(-v))) : v;
     }
 }
+#define INST_HC_DOWN_BF(N) template [[host_name("q4_hc_down_bf16_nt_" #N)]] kernel void q4_hc_down_bf16_t<N>(constant uint*, device const float4*, device const float4*, device const bfloat4*, device float*, uint, ushort, ushort, ushort);
+INST_HC_DOWN_BF(1) INST_HC_DOWN_BF(2) INST_HC_DOWN_BF(3) INST_HC_DOWN_BF(4)
+INST_HC_DOWN_BF(5) INST_HC_DOWN_BF(6) INST_HC_DOWN_BF(7) INST_HC_DOWN_BF(8)
 
-/* Native BF16 HC Up + Pre-Mix (FC_NT batched, 1 col/sg -> 4 cols/TG, 100% coalesced, 0 register spill!) */
-kernel void q4_hc_up_pre_bf16_nt(
+/* Native BF16 HC Up + Pre-Mix (compile-time template<NT> -> 9..36 regs instead of 144 regs!) */
+template<uint NT>
+kernel void q4_hc_up_pre_bf16_t(
     constant     uint    *cfg    [[buffer(0)]],
     device const float   *x      [[buffer(1)]],
     device const float   *w_norm [[buffer(2)]],
@@ -755,21 +763,24 @@ kernel void q4_hc_up_pre_bf16_nt(
     uint n_embd = cfg[0], n_rows = cfg[1];
     uint col = group * 4 + simd;
     if (col >= n_embd) return;
-    float4 l0[MAX_NT], l1[MAX_NT];
-    for (uint t = 0; t < FC_NT; ++t) {
+    float4 l0[NT], l1[NT];
+    #pragma unroll
+    for (uint t = 0; t < NT; ++t) {
         device const float4 *lo4 = (device const float4 *)(down + ulong(t) * 268);
         l0[t] = lo4[lane * 2];
         l1[t] = lo4[lane * 2 + 1];
     }
-    float acc[MAX_NT];
-    for (uint t = 0; t < FC_NT; ++t) acc[t] = 0.0f;
+    float acc[NT];
+    #pragma unroll
+    for (uint t = 0; t < NT; ++t) acc[t] = 0.0f;
     for (uint c = 0; c < 4; ++c) {
         ulong r0 = ulong(c) * n_embd + col;
         device const bfloat4 *w0 = w_up + r0 * 64;
         float4 wa = float4(w0[lane * 2]);
         float4 wb = float4(w0[lane * 2 + 1]);
         float wn = w_norm[r0];
-        for (uint t = 0; t < FC_NT; ++t) {
+        #pragma unroll
+        for (uint t = 0; t < NT; ++t) {
             float g = simd_sum(dot(wa, l0[t]) + dot(wb, l1[t]));
             if (lane == 0) {
                 float inv = down[ulong(t) * 268 + n_rows + c];
@@ -778,12 +789,17 @@ kernel void q4_hc_up_pre_bf16_nt(
         }
     }
     if (lane == 0) {
-        for (uint t = 0; t < FC_NT; ++t) dst[ulong(t) * n_embd + col] = 0.25f * acc[t];
+        #pragma unroll
+        for (uint t = 0; t < NT; ++t) dst[ulong(t) * n_embd + col] = 0.25f * acc[t];
     }
 }
+#define INST_HC_UP_BF(N) template [[host_name("q4_hc_up_pre_bf16_nt_" #N)]] kernel void q4_hc_up_pre_bf16_t<N>(constant uint*, device const float*, device const float*, device const float*, device const bfloat4*, device float*, uint, ushort, ushort);
+INST_HC_UP_BF(1) INST_HC_UP_BF(2) INST_HC_UP_BF(3) INST_HC_UP_BF(4)
+INST_HC_UP_BF(5) INST_HC_UP_BF(6) INST_HC_UP_BF(7) INST_HC_UP_BF(8)
 
-/* Coalesced 1-Row/Simdgroup Pure-FP32 Q8_0 GEMV (FC_NT, 4 rows/TG, 128 threads, ZERO barriers, ~720 GB/s!) */
-kernel void q4_gemv_q8_1row_nt(
+/* Coalesced 1-Row/Simdgroup Pure-FP32 Q8_0 GEMV (compile-time template<NT> -> zero register spill!) */
+template<uint NT>
+kernel void q4_gemv_q8_1row_t(
     constant     uint       *cfg [[buffer(0)]],
     device const block_q8_0 *w   [[buffer(1)]],
     device const float      *x   [[buffer(2)]],
@@ -799,24 +815,31 @@ kernel void q4_gemv_q8_1row_nt(
     device const block_q8_0 *w0 = w + ulong(row) * nb;
     device const float4 *x4 = (device const float4 *)x;
     uint ib = lane >> 2, iq = lane & 3u;
-    float acc[MAX_NT];
-    for (uint t = 0; t < FC_NT; ++t) acc[t] = 0.0f;
+    float acc[NT];
+    #pragma unroll
+    for (uint t = 0; t < NT; ++t) acc[t] = 0.0f;
     for (uint b = ib; b < nb; b += 8) {
         float4 wa, wb;
         q8_unpack_quarter(w0[b], iq, wa, wb);
         uint xi = b * 8 + iq * 2;
-        for (uint t = 0; t < FC_NT; ++t) {
+        #pragma unroll
+        for (uint t = 0; t < NT; ++t) {
             acc[t] += dot(wa, x4[ulong(t) * k4 + xi]) + dot(wb, x4[ulong(t) * k4 + xi + 1]);
         }
     }
-    for (uint t = 0; t < FC_NT; ++t) {
+    #pragma unroll
+    for (uint t = 0; t < NT; ++t) {
         float s = simd_sum(acc[t]);
         if (lane == 0) dst[ulong(t) * n + row] = s;
     }
 }
+#define INST_GEMV_1R(N) template [[host_name("q4_gemv_q8_1row_nt_" #N)]] kernel void q4_gemv_q8_1row_t<N>(constant uint*, device const block_q8_0*, device const float*, device float*, uint, ushort, ushort);
+INST_GEMV_1R(1) INST_GEMV_1R(2) INST_GEMV_1R(3) INST_GEMV_1R(4)
+INST_GEMV_1R(5) INST_GEMV_1R(6) INST_GEMV_1R(7) INST_GEMV_1R(8)
 
-/* Coalesced 1-Row/Simdgroup Pure-FP32 Q8_0 GEMV + 4-Stream HC Post Residual (4 rows/TG, ZERO barriers!) */
-kernel void q4_gemv_q8_hc_post_1row_nt(
+/* Coalesced 1-Row/Simdgroup Pure-FP32 Q8_0 GEMV + 4-Stream HC Post Residual (compile-time template<NT>!) */
+template<uint NT>
+kernel void q4_gemv_q8_hc_post_1row_t(
     constant     uint       *cfg    [[buffer(0)]],
     device const block_q8_0 *w      [[buffer(1)]],
     device const float      *x      [[buffer(2)]],
@@ -833,17 +856,20 @@ kernel void q4_gemv_q8_hc_post_1row_nt(
     device const block_q8_0 *w0 = w + ulong(row) * nb;
     device const float4 *x4 = (device const float4 *)x;
     uint ib = lane >> 2, iq = lane & 3u;
-    float acc[MAX_NT];
-    for (uint t = 0; t < FC_NT; ++t) acc[t] = 0.0f;
+    float acc[NT];
+    #pragma unroll
+    for (uint t = 0; t < NT; ++t) acc[t] = 0.0f;
     for (uint b = ib; b < nb; b += 8) {
         float4 wa, wb;
         q8_unpack_quarter(w0[b], iq, wa, wb);
         uint xi = b * 8 + iq * 2;
-        for (uint t = 0; t < FC_NT; ++t) {
+        #pragma unroll
+        for (uint t = 0; t < NT; ++t) {
             acc[t] += dot(wa, x4[ulong(t) * k4 + xi]) + dot(wb, x4[ulong(t) * k4 + xi + 1]);
         }
     }
-    for (uint t = 0; t < FC_NT; ++t) {
+    #pragma unroll
+    for (uint t = 0; t < NT; ++t) {
         float s = simd_sum(acc[t]);
         if (lane == 0) {
             device const float *dt = down + ulong(t) * 268 + inj_off;
@@ -855,9 +881,13 @@ kernel void q4_gemv_q8_hc_post_1row_nt(
         }
     }
 }
+#define INST_GEMV_HC_1R(N) template [[host_name("q4_gemv_q8_hc_post_1row_nt_" #N)]] kernel void q4_gemv_q8_hc_post_1row_t<N>(constant uint*, device const block_q8_0*, device const float*, device const float*, device float*, uint, ushort, ushort);
+INST_GEMV_HC_1R(1) INST_GEMV_HC_1R(2) INST_GEMV_HC_1R(3) INST_GEMV_HC_1R(4)
+INST_GEMV_HC_1R(5) INST_GEMV_HC_1R(6) INST_GEMV_HC_1R(7) INST_GEMV_HC_1R(8)
 
-/* Coalesced 1-Row/Simdgroup Q4_0 GEMV for DFlash2 Draft (FC_NT, 4 rows/TG, ~720 GB/s!) */
-kernel void q4_gemv_q4_1row_nt(
+/* Coalesced 1-Row/Simdgroup Q4_0 GEMV for DFlash2 Draft (compile-time template<NT>, ~720 GB/s!) */
+template<uint NT>
+kernel void q4_gemv_q4_1row_t(
     constant     uint       *cfg [[buffer(0)]],
     device const block_q4_0 *w   [[buffer(1)]],
     device const float      *x   [[buffer(2)]],
@@ -873,8 +903,9 @@ kernel void q4_gemv_q4_1row_nt(
     device const block_q4_0 *w0 = w + ulong(row) * nb;
     device const float4 *x4 = (device const float4 *)x;
     uint ib = lane >> 1, ih = lane & 1u; /* 16 blocks x 2 halves = 32 lanes */
-    float acc[MAX_NT];
-    for (uint t = 0; t < FC_NT; ++t) acc[t] = 0.0f;
+    float acc[NT];
+    #pragma unroll
+    for (uint t = 0; t < NT; ++t) acc[t] = 0.0f;
     for (uint b = ib; b < nb; b += 16) {
         device const block_q4_0 &blk = w0[b];
         float d = float(blk.d);
@@ -888,16 +919,21 @@ kernel void q4_gemv_q4_1row_nt(
         float4 wv2 = (ih ? (float4(c2 >> 4) - 8.0f) : (float4(c2 & 0xFu) - 8.0f)) * d;
         float4 wv3 = (ih ? (float4(c3 >> 4) - 8.0f) : (float4(c3 & 0xFu) - 8.0f)) * d;
         uint xi = b * 8 + ih * 4;
-        for (uint t = 0; t < FC_NT; ++t) {
+        #pragma unroll
+        for (uint t = 0; t < NT; ++t) {
             device const float4 *xt = x4 + ulong(t) * k4 + xi;
             acc[t] += dot(wv0, xt[0]) + dot(wv1, xt[1]) + dot(wv2, xt[2]) + dot(wv3, xt[3]);
         }
     }
-    for (uint t = 0; t < FC_NT; ++t) {
+    #pragma unroll
+    for (uint t = 0; t < NT; ++t) {
         float s = simd_sum(acc[t]);
         if (lane == 0) dst[ulong(t) * n + row] = s;
     }
 }
+#define INST_GEMV_Q4_1R(N) template [[host_name("q4_gemv_q4_1row_nt_" #N)]] kernel void q4_gemv_q4_1row_t<N>(constant uint*, device const block_q4_0*, device const float*, device float*, uint, ushort, ushort);
+INST_GEMV_Q4_1R(1) INST_GEMV_Q4_1R(2) INST_GEMV_Q4_1R(3) INST_GEMV_Q4_1R(4)
+INST_GEMV_Q4_1R(5) INST_GEMV_Q4_1R(6) INST_GEMV_Q4_1R(7) INST_GEMV_Q4_1R(8)
 
 /* Tensor-Core MMA F32 MoE Router GEMM [2048 -> 257] (grid = (33, 1, 1) x 256 threads, 8 rows/TG) */
 kernel void q4_mm_f32_router_nt(
@@ -1014,6 +1050,46 @@ kernel void q4_mm_q4_0_nt4(
     uint row = r0 + tr * 8 + mma_fm(l);
     uint tok = mma_fn(l) + e;
     if (row < n && tok < nt) y[ulong(t_base + tok) * n + row] = sum;
+}
+
+/* Tensor-Core MMA Q4_0 GEMM: 8 rows x nt(1..8) tokens per TG (128 thr -> 256 TGs for n=2048 on 60-core M3 Ultra!) */
+kernel void q4_mm_q4_0_nt4_8r(
+    constant     uint       *cfg [[buffer(0)]],
+    device const block_q4_0 *w   [[buffer(1)]],
+    device const float      *x   [[buffer(2)]],
+    device       float      *y   [[buffer(3)]],
+    uint2  tgpig                 [[threadgroup_position_in_grid]],
+    ushort tid                   [[thread_index_in_threadgroup]],
+    ushort sgitg                 [[simdgroup_index_in_threadgroup]],
+    ushort tiisg                 [[thread_index_in_simdgroup]])
+{
+    uint k = cfg[0], n = cfg[1], nt_all = cfg[2];
+    uint t_base = tgpig.y * 8;
+    uint nt = min(8u, nt_all - t_base);
+    uint nb = k / 32, nch = k / 64;
+    ushort fm = mma_fm(tiisg), fn = mma_fn(tiisg);
+    uint r0 = tgpig.x * 8;
+    device const block_q4_0 *wr0 = w + ulong(min(r0 + fm, n - 1)) * nb;
+    device const float *xb = x + ulong(t_base) * k;
+    simdgroup_float8x8 mc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    for (uint g = sgitg; g < nch; g += 4) {
+        simdgroup_half8x8 mb[8];
+        load_mb64_h(xb, k, nt, g, fm, fn, mb);
+        half wv[16];
+        dequant16_q4_0_h(wr0, g, fn, wv); mma16_accum(wv, mb, mc0);
+    }
+    threadgroup float red[4 * 64];
+    red[sgitg * 64 + 2 * tiisg + 0] = mc0.thread_elements()[0];
+    red[sgitg * 64 + 2 * tiisg + 1] = mc0.thread_elements()[1];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 64) {
+        float sum = red[tid] + red[64 + tid] + red[128 + tid] + red[192 + tid];
+        ushort l = tid >> 1;
+        ushort e = tid & 1;
+        uint row = r0 + mma_fm(l);
+        uint tok = mma_fn(l) + e;
+        if (row < n && tok < nt) y[ulong(t_base + tok) * n + row] = sum;
+    }
 }
 
 /* Tensor-Core MMA Q8_0 GEMM: 32 rows x nt(1..8) tokens per TG (256 threads = 8 simdgroups) */
@@ -1626,7 +1702,7 @@ kernel void q4_conv_commit_all(
     }
 }
 
-/* Batched GDN state recurrence (8 rows/TG + SMEM Q/K/g/beta + pre-fused w_snorm*sigmoid(z) -> ZERO exp() in ssm_out!)
+/* Batched GDN state recurrence (8 rows/TG + 9KB SMEM Q/K/g/beta + pre-fused w_snorm*sigmoid(z) -> ZERO exp() in ssm_out!)
    Grid: (16, 32, 1) x 256 threads (8 simdgroups = 8 rows/TG) */
 kernel void q4_gdn_step_wide_nt(
     constant     uint         &nt       [[buffer(0)]],
@@ -1702,8 +1778,9 @@ kernel void q4_gdn_step_wide_nt(
     ((device float4 *)(ssm_out + s_off))[lane] = ls;
 }
 
-/* Fused norm_gated + ssm_out Q8_0 GEMV + HC Post Residual (1 row/sg, ZERO exp() / qkvz reads!) */
-kernel void q4_ssm_out_fused_1row_nt(
+/* Fused norm_gated + ssm_out Q8_0 GEMV + HC Post Residual (compile-time template<NT>, ZERO exp()!) */
+template<uint NT>
+kernel void q4_ssm_out_fused_1row_t(
     constant     uint       *cfg     [[buffer(0)]],
     device const block_q8_0 *w       [[buffer(1)]],
     device const float      *gdn_raw [[buffer(2)]],
@@ -1724,21 +1801,24 @@ kernel void q4_ssm_out_fused_1row_nt(
     device const block_q8_0 *w0 = w + ulong(row) * nb;
     device const float4 *raw4 = (device const float4 *)gdn_raw;
     uint ib = lane >> 2, iq = lane & 3u;
-    float acc[MAX_NT];
-    for (uint t = 0; t < FC_NT; ++t) acc[t] = 0.0f;
+    float acc[NT];
+    #pragma unroll
+    for (uint t = 0; t < NT; ++t) acc[t] = 0.0f;
     for (uint b = ib; b < nb; b += 8) {
         float4 wa, wb;
         q8_unpack_quarter(w0[b], iq, wa, wb);
         uint xi = b * 8 + iq * 2; /* in [0..1022], float4 index in 4096 */
         uint head = xi >> 5;      /* 32 float4s per 128-dim head */
-        for (uint t = 0; t < FC_NT; ++t) {
+        #pragma unroll
+        for (uint t = 0; t < NT; ++t) {
             float inv = rsqrt(gdn_rms[ulong(t) * 32 + head] / 128.0f + 1e-6f);
             float4 r0 = raw4[ulong(t) * 1024 + xi];
             float4 r1 = raw4[ulong(t) * 1024 + xi + 1];
             acc[t] += (dot(wa, r0) + dot(wb, r1)) * inv;
         }
     }
-    for (uint t = 0; t < FC_NT; ++t) {
+    #pragma unroll
+    for (uint t = 0; t < NT; ++t) {
         float s = simd_sum(acc[t]);
         if (lane == 0) {
             device const float *dt = down + ulong(t) * 268 + inj_off;
@@ -1750,6 +1830,9 @@ kernel void q4_ssm_out_fused_1row_nt(
         }
     }
 }
+#define INST_SSM_1R(N) template [[host_name("q4_ssm_out_fused_1row_nt_" #N)]] kernel void q4_ssm_out_fused_1row_t<N>(constant uint*, device const block_q8_0*, device const float*, device const float*, device const float4*, device const float4*, device const float*, device float*, uint, ushort, ushort);
+INST_SSM_1R(1) INST_SSM_1R(2) INST_SSM_1R(3) INST_SSM_1R(4)
+INST_SSM_1R(5) INST_SSM_1R(6) INST_SSM_1R(7) INST_SSM_1R(8)
 
 /* Fused norm_gated + ssm_out Tensor-Core MMA + HC Post Residual (16 rows/TG, ZERO exp() / qkvz reads!) */
 kernel void q4_mm_q8_0_ssm_out_fused_nt(
@@ -3062,6 +3145,54 @@ kernel void q4_df_conv_add_nt(
     float v0 = inp[ulong(t) * 2048 + c];
     float v1 = (t > 0) ? inp[ulong(t - 1) * 2048 + c] : 0.0f;
     dst[ulong(t) * 2048 + c] += w0 * v0 + w1 * v1;
+}
+
+/* Fused DFlash2 conv_add + next RMSNorm (eliminates 10 dispatches + 10 UltraFusion barriers + 10 DRAM passes!)
+   Grid: (B, 1, 1) x 256 threads (8 floats/thread across 2048 dim) */
+kernel void q4_df_conv_add_rms_nt(
+    device const float *inp      [[buffer(0)]],
+    device const float *dyn      [[buffer(1)]],
+    device const float *base     [[buffer(2)]],
+    device const float *w_norm   [[buffer(3)]],
+    device       float *dst      [[buffer(4)]],
+    device       float *out_norm [[buffer(5)]],
+    uint   t                     [[threadgroup_position_in_grid]],
+    ushort tid                   [[thread_index_in_threadgroup]],
+    ushort simd                  [[simdgroup_index_in_threadgroup]],
+    ushort lane                  [[thread_index_in_simdgroup]])
+{
+    device const float *dyn_t = dyn + ulong(t) * 512 + 256;
+    device const float *in0   = inp + ulong(t) * 2048;
+    device const float *in1   = (t > 0) ? (inp + ulong(t - 1) * 2048) : in0;
+    device       float *dt    = dst + ulong(t) * 2048;
+    device       float *on    = out_norm + ulong(t) * 2048;
+
+    float vals[8];
+    float sq = 0.0f;
+    #pragma unroll
+    for (uint j = 0; j < 8; ++j) {
+        uint c = j * 256 + tid;
+        uint g = c >> 4;
+        float w0 = dyn_t[g]       + base[4096 + c];
+        float w1 = dyn_t[128 + g] + base[4096 + 2048 + c];
+        float v0 = in0[c];
+        float v1 = (t > 0) ? in1[c] : 0.0f;
+        float h  = dt[c] + w0 * v0 + w1 * v1;
+        dt[c] = h;
+        vals[j] = h;
+        sq += h * h;
+    }
+    sq = simd_sum(sq);
+    threadgroup float ps[8];
+    if (lane == 0) ps[simd] = sq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot = ps[0] + ps[1] + ps[2] + ps[3] + ps[4] + ps[5] + ps[6] + ps[7];
+    float inv = rsqrt(tot / 2048.0f + 1e-6f);
+    #pragma unroll
+    for (uint j = 0; j < 8; ++j) {
+        uint c = j * 256 + tid;
+        on[c] = vals[j] * inv * w_norm[c];
+    }
 }
 
 kernel void q4_df_kv_inject_nt(
