@@ -642,7 +642,7 @@ static void handle_generation(srv_ctx_t *srv, int fd, const char *body, int is_a
     gp.temperature      = req.has_temp  ? req.temperature      : (enable_think ? 1.0f  : 0.7f);
     gp.top_p            = req.has_top_p ? req.top_p            : (enable_think ? 0.95f : 0.80f);
     gp.top_k            = req.has_top_k ? req.top_k            : 20;
-    gp.presence_penalty = req.has_pp    ? req.presence_penalty : (enable_think ? 0.0f  : 1.5f);
+    gp.presence_penalty = req.has_pp    ? req.presence_penalty : 0.0f;
     gp.max_tokens       = req.max_tokens;
     gp.seed             = req.seed;
 

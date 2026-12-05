@@ -230,7 +230,7 @@ static const char *const MLXASM_WEB_UI_PARTS[] = {
 "    temperature: t,\n"
 "    top_p: m === 'think' ? 0.95 : 0.80,\n"
 "    top_k: 20,\n"
-"    presence_penalty: m === 'fast' ? 1.5 : 0.0,\n"
+"    presence_penalty: 0.0,\n"
 "    max_tokens\n"
 "  };\n"
 "}\n"
