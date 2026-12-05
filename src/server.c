@@ -236,6 +236,7 @@ typedef struct {
     char       *top_system;
     int         stream;
     int         enable_thinking; /* -1 = auto/default(1), 0 = off, 1 = on */
+    char        reasoning_effort[16]; /* "", "off", "low", "high", "xhigh" */
     int         has_temp;
     float       temperature;
     int         has_top_p;
@@ -244,6 +245,7 @@ typedef struct {
     int         top_k;
     int         has_pp;
     float       presence_penalty;
+    int         has_max_tokens;
     int         max_tokens;
     uint64_t    seed;
     char        model[128];
@@ -385,6 +387,44 @@ static int parse_chat_req(const char *json, chat_req_t *r)
         } else if (strcmp(key.data, "enable_thinking") == 0) {
             r->enable_thinking = (strncmp(p, "true", 4) == 0) ? 1 : 0;
             p = js_skip_val(p);
+        } else if (strcmp(key.data, "reasoning_effort") == 0 && *p == '\"') {
+            sbuf_t ef; sb_init(&ef, 16);
+            p = js_parse_str(p, &ef);
+            if (ef.len > 0) {
+                snprintf(r->reasoning_effort, sizeof(r->reasoning_effort), "%s", ef.data);
+                if (strcmp(ef.data, "off") == 0 || strcmp(ef.data, "none") == 0) {
+                    r->enable_thinking = 0;
+                } else if (r->enable_thinking < 0) {
+                    r->enable_thinking = 1;
+                }
+            }
+            sb_free(&ef);
+        } else if (strcmp(key.data, "chat_template_kwargs") == 0 && *p == '{') {
+            const char *end = js_skip_val(p);
+            if (!end) { sb_free(&key); return -1; }
+            const char *et = strstr(p, "\"enable_thinking\"");
+            if (et && et < end) {
+                const char *c = strchr(et + 17, ':');
+                if (c && c < end) {
+                    c = js_skip_ws(c + 1);
+                    if (strncmp(c, "true", 4) == 0) r->enable_thinking = 1;
+                    else if (strncmp(c, "false", 5) == 0) r->enable_thinking = 0;
+                }
+            }
+            const char *re = strstr(p, "\"reasoning_effort\"");
+            if (re && re < end) {
+                const char *c = strchr(re + 18, ':');
+                if (c && c < end) {
+                    c = js_skip_ws(c + 1);
+                    if (*c == '\"') {
+                        sbuf_t ef; sb_init(&ef, 16);
+                        js_parse_str(c, &ef);
+                        if (ef.len > 0) snprintf(r->reasoning_effort, sizeof(r->reasoning_effort), "%s", ef.data);
+                        sb_free(&ef);
+                    }
+                }
+            }
+            p = end;
         } else if (strcmp(key.data, "thinking") == 0 && *p == '{') {
             /* Anthropic thinking: {"type":"enabled"|"disabled"} */
             const char *end = js_skip_val(p);
@@ -406,7 +446,7 @@ static int parse_chat_req(const char *json, chat_req_t *r)
             p = js_skip_val(p);
         } else if (strcmp(key.data, "max_tokens") == 0 || strcmp(key.data, "max_completion_tokens") == 0) {
             int mt = atoi(p);
-            if (mt > 0) r->max_tokens = mt;
+            if (mt > 0) { r->max_tokens = mt; r->has_max_tokens = 1; }
             p = js_skip_val(p);
         } else if (strcmp(key.data, "seed") == 0) {
             r->seed = (uint64_t)strtoull(p, NULL, 10);
@@ -430,6 +470,23 @@ static int parse_chat_req(const char *json, chat_req_t *r)
 /* Format messages into canonical Qwen4 ChatML template */
 static void format_qwen4_prompt(const chat_req_t *r, int enable_thinking, sbuf_t *out)
 {
+    /* Official Qwen4 chat_template ALWAYS begins with a dedicated Reasoning effort block.
+       Without it, Qwen4 Thinking runs unbounded and exhausts max_tokens before closing </think>. */
+    const char *effort = "off";
+    if (enable_thinking) {
+        if (strcmp(r->reasoning_effort, "low") == 0 ||
+            strcmp(r->reasoning_effort, "high") == 0 ||
+            strcmp(r->reasoning_effort, "xhigh") == 0) {
+            effort = r->reasoning_effort;
+        } else {
+            /* Default to "low" so Thinking reasons concisely and closes </think> inside token budget */
+            effort = "low";
+        }
+    }
+    sb_append(out, "<|im_start|>system\nReasoning effort is set to ");
+    sb_append(out, effort);
+    sb_append(out, ".<|im_end|>\n");
+
     int has_sys = 0;
     for (size_t i = 0; i < r->n_msgs; i++) {
         if (strcmp(r->msgs[i].role, "system") == 0 || strcmp(r->msgs[i].role, "developer") == 0) {
@@ -606,22 +663,45 @@ static int stream_token_cb(int32_t token_id, const char *piece, size_t piece_len
         return emit_chunk(st, 0, piece, piece_len);
     }
 
-    /* While inside <think>, detect </think> cleanly even if split across token pieces! */
+    /* Fast path: while inside <think> with no partial "</think>" match buffered and no '<'
+       in this token piece, emit the entire token as ONE SSE chunk (1 SSE event == 1 token!). */
+    if (st->tag_len == 0 && memchr(piece, '<', piece_len) == NULL) {
+        return emit_chunk(st, 1, piece, piece_len);
+    }
+
+    /* Slow path: detect "</think>" cleanly even if split across token pieces, while batching
+       contiguous non-'<' runs so we don't emit 1 SSE event per byte. */
     static const char END_TAG[] = "</think>";
-    for (size_t i = 0; i < piece_len; i++) {
+    size_t i = 0;
+    while (i < piece_len) {
         if (!st->in_think) {
             return emit_chunk(st, 0, piece + i, piece_len - i);
         }
-        char c = piece[i];
+        if (st->tag_len == 0) {
+            const char *lt = memchr(piece + i, '<', piece_len - i);
+            size_t run = lt ? (size_t)(lt - (piece + i)) : (piece_len - i);
+            if (run > 0) {
+                if (emit_chunk(st, 1, piece + i, run) != 0) return 1;
+                i += run;
+                continue;
+            }
+        }
+        char c = piece[i++];
         st->tag_buf[st->tag_len++] = c;
         if (st->tag_len == 8 && memcmp(st->tag_buf, END_TAG, 8) == 0) {
             st->tag_len = 0;
             st->in_think = 0;
             st->strip_post_think_nl = 1;
         } else if (memcmp(st->tag_buf, END_TAG, st->tag_len) != 0) {
-            /* Flush non-matching prefix */
-            if (emit_chunk(st, 1, st->tag_buf, st->tag_len) != 0) return 1;
-            st->tag_len = 0;
+            /* Flush non-matching prefix, preserving a trailing '<' that may begin "</think>"! */
+            if (st->tag_len > 1 && c == '<') {
+                if (emit_chunk(st, 1, st->tag_buf, st->tag_len - 1) != 0) return 1;
+                st->tag_buf[0] = '<';
+                st->tag_len = 1;
+            } else {
+                if (emit_chunk(st, 1, st->tag_buf, st->tag_len) != 0) return 1;
+                st->tag_len = 0;
+            }
         }
     }
     return 0;
@@ -642,8 +722,8 @@ static void handle_generation(srv_ctx_t *srv, int fd, const char *body, int is_a
     gp.temperature      = req.has_temp  ? req.temperature      : (enable_think ? 1.0f  : 0.7f);
     gp.top_p            = req.has_top_p ? req.top_p            : (enable_think ? 0.95f : 0.80f);
     gp.top_k            = req.has_top_k ? req.top_k            : 20;
-    gp.presence_penalty = req.has_pp    ? req.presence_penalty : 0.0f;
-    gp.max_tokens       = req.max_tokens;
+    gp.presence_penalty = req.has_pp         ? req.presence_penalty : 0.0f;
+    gp.max_tokens       = req.has_max_tokens ? req.max_tokens       : (enable_think ? 16384 : 8192);
     gp.seed             = req.seed;
 
     sbuf_t prompt_str; sb_init(&prompt_str, 4096);

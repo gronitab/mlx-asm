@@ -4,11 +4,13 @@
 #include <fcntl.h>
 #include <math.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <time.h>
 #include <unistd.h>
 #include "../gguf.h"
@@ -309,7 +311,7 @@ static q4_slice_t q4_bind(id<MTLDevice> dev, q4_model_files_t *mf, const char *n
 }
 
 /* Gather 16 x 128 = 2048 floats from IQ4_NL (type 20) per_layer_token_embd (72 bytes/row)
-   using pure ARM64 NEON `tbl` 16-way hardware LUT assembly (ai_iq4nl_dequant_blocks)! */
+   using 16-way parallel software prefetch + pure ARM64 NEON `tbl` LUT assembly! */
 static void ple_gather_iq4nl_cpu(const q4_model_files_t *mf, const uint8_t *ple_base,
                                  const int32_t *hist, size_t len, float *dst)
 {
@@ -321,15 +323,27 @@ static void ple_gather_iq4nl_cpu(const q4_model_files_t *mf, const uint8_t *ple_
     for (int k = 1; k < n_gram; k++) {
         ctx[k] = (len > (size_t)k) ? (int64_t)hist[len - 1 - k] : eos;
     }
+    /* Phase 1: compute all hash rows and prefetch all 16 rows concurrently into CPU MSHRs */
+    uint64_t rows[32];
+    int n_hashes = (n_gram - 1) * per_gram;
+    if (n_hashes > 32) n_hashes = 32;
     for (int ng = 0; ng < n_gram - 1; ng++) {
         int order = ng + 2;
+        uint64_t acc = 0;
+        for (int k = 0; k < order; k++) acc ^= (uint64_t)ctx[k] * mf->ple_mult[k];
         for (int h = 0; h < per_gram; h++) {
             int hi = ng * per_gram + h;
-            uint64_t acc = 0;
-            for (int k = 0; k < order; k++) acc ^= (uint64_t)ctx[k] * mf->ple_mult[k];
+            if (hi >= 32) break;
             uint64_t row = mf->ple_off[hi] + (acc % mf->ple_vsz[hi]);
-            ai_iq4nl_dequant_blocks(ple_base + row * 72, dst + hi * 128, 4);
+            rows[hi] = row;
+            const uint8_t *p = ple_base + row * 72;
+            __builtin_prefetch(p, 0, 0);
+            __builtin_prefetch(p + 71, 0, 0);
         }
+    }
+    /* Phase 2: NEON TBL 16-way hardware LUT dequantization */
+    for (int hi = 0; hi < n_hashes; hi++) {
+        ai_iq4nl_dequant_blocks(ple_base + rows[hi] * 72, dst + hi * 128, 4);
     }
 }
 
@@ -681,9 +695,63 @@ struct q4_engine {
     uint32_t         n_draft;
     char             dev_name[128];
     pthread_mutex_t  mu;
+    pthread_t        ple_warm_tid;
+    int              ple_warm_started;
+    _Atomic int      ple_warm_stop;
+    const uint8_t   *ple_warm_ptr;
+    size_t           ple_warm_bytes;
     q4_gen_block_t   gen_block;
     void           (^cleanup_block)(void);
 };
+
+/* Background parallel NVMe -> RAM pre-warmer for the 11.52 GB Engram (PLE) table.
+   Eliminates random SSD page faults during prefill and decode while keeping startup instant! */
+static void *q4_ple_warm_thread(void *arg)
+{
+    q4_engine_t *eng = (q4_engine_t *)arg;
+    const uint8_t *ptr = eng->ple_warm_ptr;
+    size_t nbytes = eng->ple_warm_bytes;
+    if (!ptr || nbytes == 0) return NULL;
+
+    double t0 = q4_now_sec();
+    uintptr_t p_lo = (uintptr_t)ptr & ~(uintptr_t)16383;
+    size_t p_len = nbytes + ((uintptr_t)ptr - p_lo);
+    const uint8_t *base = (const uint8_t *)p_lo;
+
+    madvise((void *)p_lo, p_len, MADV_SEQUENTIAL);
+    madvise((void *)p_lo, p_len, MADV_WILLNEED);
+
+    const size_t n_workers = 4;
+    const size_t chunk = ((p_len + n_workers - 1) / n_workers + 16383) & ~(size_t)16383;
+    __block uint64_t sink_acc = 0;
+    dispatch_apply(n_workers, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^(size_t wi) {
+        size_t s = wi * chunk;
+        size_t e = s + chunk;
+        if (s >= p_len) return;
+        if (e > p_len) e = p_len;
+        uint64_t local_sum = 0;
+        size_t pages = 0;
+        for (size_t off = s; off < e; off += 16384) {
+            if ((pages++ & 255u) == 0 &&
+                atomic_load_explicit(&eng->ple_warm_stop, memory_order_relaxed)) {
+                return;
+            }
+            local_sum += base[off];
+        }
+        __sync_fetch_and_add(&sink_acc, local_sum);
+    });
+    volatile uint64_t keep = sink_acc;
+    (void)keep;
+
+    madvise((void *)p_lo, p_len, MADV_RANDOM);
+    if (!atomic_load_explicit(&eng->ple_warm_stop, memory_order_relaxed)) {
+        double dt = q4_now_sec() - t0;
+        fprintf(stderr, "[Engram/PLE] Warmed %.2f GB into RAM in %.2fs (%.1f GB/s, zero SSD page faults)\n",
+                (double)nbytes / (1024.0 * 1024.0 * 1024.0), dt,
+                ((double)nbytes / (1024.0 * 1024.0 * 1024.0)) / (dt > 1e-6 ? dt : 1e-6));
+    }
+    return NULL;
+}
 
 static int q4_engine_build_gen_block(
     q4_engine_t *eng,
@@ -1316,6 +1384,9 @@ static int q4_engine_build_gen_block(
             [enc setBuffer:tok_embd.buf offset:tok_embd.off atIndex:1];
             [enc setBuffer:b_res_hc_nt offset:0 atIndex:2];
             [enc dispatchThreadgroups:MTLSizeMake(16, nt, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            /* Overlap Layer-1 Engram key+val projections concurrently with embed_nt (zero layer-0 dep, saves 1 barrier!) */
+            enc_gemv(enc, ple_key, b_ple_emb_nt, 0, b_ple_key_nt, 2048, 8192, nt);
+            enc_gemv(enc, ple_val, b_ple_emb_nt, 0, b_ple_val_nt, 2048, 2048, nt);
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
             if (dump_layers_active && b_layer_dump) {
                 uint32_t slot0 = 0;
@@ -1336,10 +1407,7 @@ static int q4_engine_build_gen_block(
                     [enc dispatchThreadgroups:MTLSizeMake(16, nt, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 }
                 if (l == 1) {
-                    enc_gemv(enc, ple_key, b_ple_emb_nt, 0, b_ple_key_nt, 2048, 8192, nt);
-                    enc_gemv(enc, ple_val, b_ple_emb_nt, 0, b_ple_val_nt, 2048, 2048, nt);
-                    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-
+                    /* b_ple_key_nt and b_ple_val_nt were already computed concurrently with p_embed_nt! */
                     uint32_t pcfg[2] = {pos0, nt};
                     [enc setComputePipelineState:p_ple_apply_nt];
                     [enc setBytes:pcfg length:8 atIndex:0];
@@ -3545,11 +3613,27 @@ q4_engine_t *q4_engine_create(const char *shard0_path, const char *spec_shader_p
         const q4_tinfo_t *ple_ti = q4_find(&eng->mf, "per_layer_token_embd.weight");
         const uint8_t *ple_cpu_base = (const uint8_t *)eng->mf.shards[ple_ti->shard_idx].mmap_base
                                     + eng->mf.shards[ple_ti->shard_idx].data_offset + ple_ti->offset;
-        /* Prevent macOS 32x sequential SSD read-ahead amplification on random PLE n-gram lookups! */
+        /* Prevent macOS 32x sequential SSD read-ahead amplification on random PLE n-gram lookups,
+           and on >=64 GB Unified Memory hosts asynchronously warm the 11.52 GB Engram table into RAM! */
         {
             uintptr_t p_lo = (uintptr_t)ple_cpu_base & ~(uintptr_t)16383;
             size_t p_len = (size_t)ple_ti->nbytes + ((uintptr_t)ple_cpu_base - p_lo);
             madvise((void *)p_lo, p_len, MADV_RANDOM);
+
+            uint64_t memsize = 0;
+            size_t msz = sizeof(memsize);
+            if (sysctlbyname("hw.memsize", &memsize, &msz, NULL, 0) == 0 &&
+                memsize >= (64ULL << 30) &&
+                getenv("MLXASM_NO_PLE_WARM") == NULL) {
+                eng->ple_warm_ptr = ple_cpu_base;
+                eng->ple_warm_bytes = (size_t)ple_ti->nbytes;
+                atomic_store_explicit(&eng->ple_warm_stop, 0, memory_order_relaxed);
+                if (getenv("MLXASM_PLE_WARM_SYNC") != NULL) {
+                    q4_ple_warm_thread(eng);
+                } else if (pthread_create(&eng->ple_warm_tid, NULL, q4_ple_warm_thread, eng) == 0) {
+                    eng->ple_warm_started = 1;
+                }
+            }
         }
 
         q4_slice_t ple_key  = q4_bind(dev, &eng->mf, "blk.1.ple_key.weight");
@@ -3626,6 +3710,11 @@ q4_engine_t *q4_engine_create(const char *shard0_path, const char *spec_shader_p
 void q4_engine_destroy(q4_engine_t *eng)
 {
     if (!eng) return;
+    if (eng->ple_warm_started) {
+        atomic_store_explicit(&eng->ple_warm_stop, 1, memory_order_relaxed);
+        pthread_join(eng->ple_warm_tid, NULL);
+        eng->ple_warm_started = 0;
+    }
     if (eng->cleanup_block) { eng->cleanup_block(); eng->cleanup_block = nil; }
     eng->gen_block = nil;
     free(eng->hist);
