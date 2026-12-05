@@ -42,6 +42,8 @@ void         q4_engine_destroy(q4_engine_t *eng);
 
 uint32_t     q4_engine_max_ctx(const q4_engine_t *eng);
 const char  *q4_engine_device_name(const q4_engine_t *eng);
+const char  *q4_engine_quant_name(const q4_engine_t *eng);
+int          q4_engine_quant_bits(const q4_engine_t *eng);
 size_t       q4_engine_tokenize(const q4_engine_t *eng, const char *text,
                                 int32_t *out_ids, size_t max_out);
 size_t       q4_engine_detokenize(const q4_engine_t *eng, int32_t id,
