@@ -1696,24 +1696,14 @@ static int q4_engine_build_gen_block(
         q4_q8_to_q4p_mat((const uint8_t *)df_fc.cpu_ptr, (uint8_t *)[b_df_fc_q4p contents], 2048, 10240);
         df_fc_q4p.buf = b_df_fc_q4p; df_fc_q4p.off = 0; df_fc_q4p.ggml_type = 22;
     }
-    if (use_df_q8 >= 2) {
-        df_fc = df_fc_q4p; /* 100% exact Q8P M=64 prefill + decode! */
-        conv_df_q4p(&df_sel_hidden, 256, 2048);
-    } else {
-        conv_df_q4(&df_fc, (size_t)10240 * 2048);
-        conv_df_q4(&df_sel_hidden, (size_t)2048 * 256);
-    }
+    conv_df_q4(&df_fc, (size_t)10240 * 2048);
+    conv_df_q4(&df_sel_hidden, (size_t)2048 * 256);
     for (int il = 0; il < 5; il++) {
         q4_df_layer_t *D = &df_layers[il];
         conv_df_q4p(&D->attn_conv_proj, 512,  2048);
         conv_df_q4p(&D->attn_q,         2048, 2048);
-        if (use_df_q8 >= 2) {
-            conv_df_q4p(&D->attn_k,     256,  2048);
-            conv_df_q4p(&D->attn_v,     256,  2048);
-        } else {
-            conv_df_q4(&D->attn_k,      (size_t)2048 * 256);
-            conv_df_q4(&D->attn_v,      (size_t)2048 * 256);
-        }
+        conv_df_q4(&D->attn_k,          (size_t)2048 * 256);
+        conv_df_q4(&D->attn_v,          (size_t)2048 * 256);
         conv_df_q4p(&D->attn_output,    2048, 2048);
         conv_df_q4p(&D->ffn_conv_proj,  512,  2048);
         conv_df_q4p(&D->ffn_gate,       6144, 2048);
