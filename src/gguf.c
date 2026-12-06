@@ -146,6 +146,12 @@ int gguf_open(gguf_file_t *g, const char *path)
             g->rope_theta = r_f32(&r);
         } else if (key_ends_with(k, klen, ".attention.layer_norm_rms_epsilon") && vt == 6) {
             g->rms_eps = r_f32(&r);
+        } else if (key_eq(k, klen, "tokenizer.ggml.pre") && vt == 8) {
+            const char *v = NULL; uint32_t vlen = 0;
+            if (r_str_view(&r, &v, &vlen) != 0) goto fail;
+            if (vlen >= sizeof(g->tok_pre)) vlen = sizeof(g->tok_pre) - 1;
+            memcpy(g->tok_pre, v, vlen);
+            g->tok_pre[vlen] = '\0';
         } else if (key_eq(k, klen, "tokenizer.ggml.eos_token_id") && vt == 4) {
             g->eos_id = r_u32(&r);
         } else if (key_eq(k, klen, "tokenizer.ggml.bos_token_id") && vt == 4) {

@@ -77,7 +77,7 @@ $(BUILD)/server.o: src/server.c src/qwen4.h src/web_ui.h | $(BUILD)
 $(BUILD)/gguf.o: src/gguf.c src/gguf.h src/kernels.h | $(BUILD)
 	$(CC) $(CFLAGS) -Isrc -c $< -o $@
 
-$(BUILD)/tokenizer.o: src/tokenizer.c src/tokenizer.h src/gguf.h | $(BUILD)
+$(BUILD)/tokenizer.o: src/tokenizer.c src/tokenizer.h src/gguf.h src/unicode_tables.h | $(BUILD)
 	$(CC) $(CFLAGS) -Isrc -c $< -o $@
 
 $(BUILD)/model.o: src/model.c src/model.h src/gguf.h src/kernels.h | $(BUILD)

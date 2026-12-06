@@ -1,9 +1,13 @@
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#endif
 #define _POSIX_C_SOURCE 200809L
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
@@ -799,21 +803,53 @@ static int parse_chat_req(const char *json, chat_req_t *r)
     return 0;
 }
 
-static void sb_append_trimmed(sbuf_t *out, const char *s)
+static void sb_append_trimmed_n(sbuf_t *out, const char *s, size_t len)
 {
-    if (!s) return;
-    while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;
-    size_t len = strlen(s);
+    if (!s || len == 0) return;
+    while (len > 0 && (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n')) { s++; len--; }
     while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t' || s[len - 1] == '\r' || s[len - 1] == '\n')) len--;
     if (len > 0) sb_append_n(out, s, len);
 }
 
-/* Render one assistant tool_call in canonical Qwen4 XML format */
-static void render_tool_call_xml(sbuf_t *out, const chat_tool_call_t *tc)
+static void sb_append_trimmed(sbuf_t *out, const char *s)
 {
-    sb_append(out, "<tool_call>\n<function=");
-    sb_append(out, tc->name ? tc->name : "");
-    sb_append(out, ">\n");
+    if (s) sb_append_trimmed_n(out, s, strlen(s));
+}
+
+typedef struct {
+    const q4_engine_t *eng;
+    int32_t           *ids;
+    size_t             len;
+    size_t             cap;
+} tok_buf_t;
+
+static void tb_flush_plain(tok_buf_t *tb, sbuf_t *plain)
+{
+    if (plain->len == 0) return;
+    if (tb->len < tb->cap) {
+        tb->len += q4_engine_tokenize_ex(tb->eng, plain->data, plain->len,
+                                         tb->ids + tb->len, tb->cap - tb->len, 0);
+    }
+    plain->len = 0;
+    if (plain->data) plain->data[0] = '\0';
+}
+
+static void tb_special(tok_buf_t *tb, sbuf_t *plain, const char *tag)
+{
+    tb_flush_plain(tb, plain);
+    if (tb->len < tb->cap) {
+        tb->len += q4_engine_tokenize_ex(tb->eng, tag, strlen(tag),
+                                         tb->ids + tb->len, tb->cap - tb->len, 1);
+    }
+}
+
+/* Render one assistant tool_call in canonical Qwen4 XML format with special <tool_call> tokens */
+static void tokenize_tool_call_xml(tok_buf_t *tb, sbuf_t *plain, const chat_tool_call_t *tc)
+{
+    tb_special(tb, plain, "<tool_call>");
+    sb_append(plain, "\n<function=");
+    sb_append(plain, tc->name ? tc->name : "");
+    sb_append(plain, ">\n");
     const char *p = tc->arguments_json ? js_skip_ws(tc->arguments_json) : "";
     if (*p == '{') {
         p++;
@@ -826,33 +862,40 @@ static void render_tool_call_xml(sbuf_t *out, const chat_tool_call_t *tc)
             p = js_skip_ws(p);
             if (*p != ':') { sb_free(&ak); break; }
             p = js_skip_ws(p + 1);
-            sb_append(out, "<parameter=");
-            sb_append_n(out, ak.data, ak.len);
-            sb_append(out, ">\n");
+            sb_append(plain, "<parameter=");
+            sb_append_n(plain, ak.data, ak.len);
+            sb_append(plain, ">\n");
             if (*p == '\"') {
                 sbuf_t av; sb_init(&av, 128);
                 p = js_parse_str(p, &av);
-                sb_append_n(out, av.data, av.len);
+                sb_append_n(plain, av.data, av.len);
                 sb_free(&av);
             } else {
                 const char *ve = js_skip_val(p);
                 if (!ve) { sb_free(&ak); break; }
-                sb_append_n(out, p, (size_t)(ve - p));
+                sb_append_n(plain, p, (size_t)(ve - p));
                 p = ve;
             }
-            sb_append(out, "\n</parameter>\n");
+            sb_append(plain, "\n</parameter>\n");
             sb_free(&ak);
             if (!p) break;
             p = js_skip_ws(p);
             if (*p == ',') p++;
         }
     }
-    sb_append(out, "</function>\n</tool_call>");
+    sb_append(plain, "</function>\n");
+    tb_special(tb, plain, "</tool_call>");
 }
 
-/* Format messages into canonical Qwen4 ChatML template (byte-faithful to official Jinja template!) */
-static void format_qwen4_prompt(const chat_req_t *r, int enable_thinking, sbuf_t *out)
+/* Tokenize messages into canonical Qwen4 ChatML token IDs with anti-injection:
+   template control tokens (<|im_start|>, <|im_end|>, <think>, </think>, <tool_call>, </tool_call>)
+   are encoded with allow_special=1 while all message/tool payloads use allow_special=0! */
+static size_t tokenize_qwen4_prompt(const q4_engine_t *eng, const chat_req_t *r,
+                                    int enable_thinking, int32_t *out_ids, size_t max_out)
 {
+    tok_buf_t tb = { eng, out_ids, 0, max_out };
+    sbuf_t plain; sb_init(&plain, 4096);
+
     const char *effort = "off";
     if (enable_thinking) {
         if (strcmp(r->reasoning_effort, "low") == 0 ||
@@ -865,23 +908,26 @@ static void format_qwen4_prompt(const chat_req_t *r, int enable_thinking, sbuf_t
             effort = "high";
         }
     }
-    sb_append(out, "<|im_start|>system\nReasoning effort is set to ");
-    sb_append(out, effort);
-    sb_append(out, ".");
+    tb_special(&tb, &plain, "<|im_start|>");
+    sb_append(&plain, "system\nReasoning effort is set to ");
+    sb_append(&plain, effort);
+    sb_append(&plain, ".");
     if (r->n_tools > 0) {
-        sb_append(out,
+        sb_append(&plain,
             "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
             "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
         for (size_t i = 0; i < r->n_tools; i++) {
-            sb_append(out, r->tools_json[i]);
-            sb_append(out, "\n");
+            sb_append(&plain, r->tools_json[i]);
+            sb_append(&plain, "\n");
         }
-        sb_append(out,
-            "</tools>\n\nIf you choose to call a function, use exactly this format:\n"
-            "<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n"
-            "{parameter-value}\n</parameter>\n</function>\n</tool_call>");
+        sb_append(&plain, "</tools>\n\nIf you choose to call a function, use exactly this format:\n");
+        tb_special(&tb, &plain, "<tool_call>");
+        sb_append(&plain, "\n<function={function-name}>\n<parameter={parameter-name}>\n"
+                          "{parameter-value}\n</parameter>\n</function>\n");
+        tb_special(&tb, &plain, "</tool_call>");
     }
-    sb_append(out, "<|im_end|>\n");
+    tb_special(&tb, &plain, "<|im_end|>");
+    sb_append(&plain, "\n");
 
     int has_sys = 0;
     for (size_t i = 0; i < r->n_msgs; i++) {
@@ -890,9 +936,11 @@ static void format_qwen4_prompt(const chat_req_t *r, int enable_thinking, sbuf_t
         }
     }
     if (!has_sys && r->top_system && r->top_system[0]) {
-        sb_append(out, "<|im_start|>system\n");
-        sb_append(out, r->top_system);
-        sb_append(out, "<|im_end|>\n");
+        tb_special(&tb, &plain, "<|im_start|>");
+        sb_append(&plain, "system\n");
+        sb_append(&plain, r->top_system);
+        tb_special(&tb, &plain, "<|im_end|>");
+        sb_append(&plain, "\n");
     }
 
     /* Reorder consecutive tool-result runs to match preceding assistant's tool_calls[].id */
@@ -950,41 +998,60 @@ static void format_qwen4_prompt(const chat_req_t *r, int enable_thinking, sbuf_t
         const char *role = m->role;
         if (strcmp(role, "developer") == 0) role = "system";
         if (strcmp(role, "system") == 0 || strcmp(role, "user") == 0) {
-            sb_append(out, "<|im_start|>");
-            sb_append(out, role);
-            sb_append(out, "\n");
-            sb_append(out, m->content);
-            sb_append(out, "<|im_end|>\n");
+            tb_special(&tb, &plain, "<|im_start|>");
+            sb_append(&plain, role);
+            sb_append(&plain, "\n");
+            sb_append(&plain, m->content);
+            tb_special(&tb, &plain, "<|im_end|>");
+            sb_append(&plain, "\n");
         } else if (strcmp(role, "assistant") == 0) {
-            sb_append(out, "<|im_start|>assistant\n<think>");
+            tb_special(&tb, &plain, "<|im_start|>");
+            sb_append(&plain, "assistant\n");
+            tb_special(&tb, &plain, "<think>");
             if (m->reasoning && m->reasoning[0]) {
-                sb_append_trimmed(out, m->reasoning);
-                sb_append(out, "</think>");
-                sb_append_trimmed(out, m->content);
+                sb_append_trimmed(&plain, m->reasoning);
+                tb_special(&tb, &plain, "</think>");
+                sb_append_trimmed(&plain, m->content);
             } else if (m->content && strncmp(m->content, "<think>", 7) == 0) {
-                /* Caller embedded <think> directly in content */
-                sb_append_trimmed(out, m->content + 7);
+                /* Caller embedded <think>...</think> directly in content */
+                const char *after = m->content + 7;
+                const char *end_th = strstr(after, "</think>");
+                if (end_th) {
+                    sb_append_trimmed_n(&plain, after, (size_t)(end_th - after));
+                    tb_special(&tb, &plain, "</think>");
+                    sb_append_trimmed(&plain, end_th + 8);
+                } else {
+                    sb_append_trimmed(&plain, after);
+                }
             } else {
-                sb_append(out, "</think>");
-                sb_append_trimmed(out, m->content);
+                tb_special(&tb, &plain, "</think>");
+                sb_append_trimmed(&plain, m->content);
             }
             for (size_t t = 0; t < m->n_tool_calls; t++) {
-                render_tool_call_xml(out, &m->tool_calls[t]);
+                tokenize_tool_call_xml(&tb, &plain, &m->tool_calls[t]);
             }
-            sb_append(out, "<|im_end|>\n");
+            tb_special(&tb, &plain, "<|im_end|>");
+            sb_append(&plain, "\n");
         } else if (strcmp(role, "tool") == 0) {
-            sb_append(out, "<|im_start|>tool\n");
-            sb_append(out, m->content);
-            sb_append(out, "\n<|im_end|>\n");
+            tb_special(&tb, &plain, "<|im_start|>");
+            sb_append(&plain, "tool\n");
+            sb_append(&plain, m->content);
+            sb_append(&plain, "\n");
+            tb_special(&tb, &plain, "<|im_end|>");
+            sb_append(&plain, "\n");
         }
     }
     free(order);
 
-    if (enable_thinking) {
-        sb_append(out, "<|im_start|>assistant\n<think>");
-    } else {
-        sb_append(out, "<|im_start|>assistant\n<think></think>");
+    tb_special(&tb, &plain, "<|im_start|>");
+    sb_append(&plain, "assistant\n");
+    tb_special(&tb, &plain, "<think>");
+    if (!enable_thinking) {
+        tb_special(&tb, &plain, "</think>");
     }
+    tb_flush_plain(&tb, &plain);
+    sb_free(&plain);
+    return tb.len;
 }
 
 /* ============================================================================
@@ -1002,6 +1069,27 @@ static int send_all(int fd, const char *buf, size_t len)
         }
         if (n == 0) return -1;
         sent += (size_t)n;
+    }
+    return 0;
+}
+
+static int socket_peer_closed(int fd)
+{
+    struct pollfd pfd;
+    pfd.fd = fd;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    if (poll(&pfd, 1, 0) <= 0) return 0;
+    if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) return 1;
+    if (pfd.revents & POLLIN) {
+        char b;
+        int flags = MSG_PEEK;
+#ifdef MSG_DONTWAIT
+        flags |= MSG_DONTWAIT;
+#endif
+        ssize_t n = recv(fd, &b, 1, flags);
+        if (n == 0) return 1;
+        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return 1;
     }
     return 0;
 }
@@ -1068,6 +1156,7 @@ typedef struct {
     int               win_head;
     int               win_count;
     double            last_live_t;
+    double            last_ka_t;
 } stream_state_t;
 
 /* Strict validator for raw JSON values (true/false/null/number/object/array) */
@@ -1245,7 +1334,29 @@ static int emit_parsed_tool_call(stream_state_t *st, const char *body, size_t bo
 
                 const char *vs = pk_end + 1;
                 const char *pend = strstr(vs, "</parameter>");
-                if (!pend || pend > limit) pend = limit;
+                const char *next_cur = limit;
+                if (pend && pend < limit) {
+                    next_cur = pend + 12;
+                } else {
+                    pend = limit;
+                }
+                /* Guard against missing </parameter> before a sibling <parameter=KEY> */
+                const char *scan = vs;
+                while (scan < pend) {
+                    const char *np = strstr(scan, "<parameter=");
+                    if (!np || np >= pend) break;
+                    if (np == vs || np[-1] == '\n') {
+                        const char *nks = np + 11;
+                        const char *nke = nks;
+                        while (nke < pend && (isalnum((unsigned char)*nke) || *nke == '_' || *nke == '-')) nke++;
+                        if (nke > nks && nke < pend && *nke == '>') {
+                            pend = np;
+                            next_cur = np;
+                            break;
+                        }
+                    }
+                    scan = np + 11;
+                }
                 const char *ve = pend;
                 /* Qwen4 wraps parameter values with one leading \n and one trailing \n */
                 if (vs < ve && *vs == '\r') vs++;
@@ -1283,7 +1394,7 @@ static int emit_parsed_tool_call(stream_state_t *st, const char *body, size_t bo
 
                 sb_free(&pk);
                 n_params++;
-                cur = (pend < limit && strncmp(pend, "</parameter>", 12) == 0) ? (pend + 12) : limit;
+                cur = next_cur;
             }
             sb_append(&args, "}");
             if (fname.len > 0) parsed = 1;
@@ -1461,6 +1572,7 @@ static int process_content_bytes(stream_state_t *st, const char *piece, size_t p
                 }
                 st->tc_tag_len = 0;
                 st->in_tool_call = 1;
+                st->last_ka_t = st->cur_elapsed;
                 st->tc_body.len = 0;
                 if (st->tc_body.data) st->tc_body.data[0] = '\0';
             } else if (memcmp(st->tc_tag_buf, OPEN_TAG, st->tc_tag_len) != 0) {
@@ -1492,14 +1604,28 @@ static int process_content_bytes(stream_state_t *st, const char *piece, size_t p
                 st->tc_body.len = 0;
                 st->strip_post_think_nl = 1;
                 if (rc != 0) break;
-            } else if (memcmp(st->tc_tag_buf, CLOSE_TAG, st->tc_tag_len) != 0) {
-                if (st->tc_tag_len > 1 && c == '<') {
-                    sb_append_n(&st->tc_body, st->tc_tag_buf, st->tc_tag_len - 1);
-                    st->tc_tag_buf[0] = '<';
-                    st->tc_tag_len = 1;
-                } else {
-                    sb_append_n(&st->tc_body, st->tc_tag_buf, st->tc_tag_len);
-                    st->tc_tag_len = 0;
+            } else if (st->tc_tag_len == 11 && memcmp(st->tc_tag_buf, OPEN_TAG, 11) == 0) {
+                /* Recovery: model opened a new <tool_call> without closing the previous one */
+                st->tc_tag_len = 0;
+                if (st->tc_body.len > 0) {
+                    rc = emit_parsed_tool_call(st, st->tc_body.data, st->tc_body.len);
+                    st->tc_body.len = 0;
+                    if (st->tc_body.data) st->tc_body.data[0] = '\0';
+                    if (rc != 0) break;
+                }
+                st->last_ka_t = st->cur_elapsed;
+            } else {
+                int match_close = (st->tc_tag_len <= 12 && memcmp(st->tc_tag_buf, CLOSE_TAG, st->tc_tag_len) == 0);
+                int match_open  = (st->tc_tag_len <= 11 && memcmp(st->tc_tag_buf, OPEN_TAG, st->tc_tag_len) == 0);
+                if (!match_close && !match_open) {
+                    if (st->tc_tag_len > 1 && c == '<') {
+                        sb_append_n(&st->tc_body, st->tc_tag_buf, st->tc_tag_len - 1);
+                        st->tc_tag_buf[0] = '<';
+                        st->tc_tag_len = 1;
+                    } else {
+                        sb_append_n(&st->tc_body, st->tc_tag_buf, st->tc_tag_len);
+                        st->tc_tag_len = 0;
+                    }
                 }
             }
         }
@@ -1518,6 +1644,23 @@ static int stream_token_cb(int32_t token_id, const char *piece, size_t piece_len
     stream_state_t *st = (stream_state_t *)user_ctx;
     st->cur_n_gen = n_gen;
     st->cur_elapsed = elapsed_sec;
+
+    /* Immediately abort GPU generation if client closed the socket (e.g. Stop button / timeout) */
+    if ((n_gen & 15) == 0 && socket_peer_closed(st->fd)) {
+        st->write_err = 1;
+        return 1;
+    }
+
+    /* Send periodic SSE keepalive while buffering large <tool_call> payloads so HTTP idle
+       timeouts never fire and dead peers are detected promptly */
+    if (st->in_tool_call && st->stream && elapsed_sec - st->last_ka_t >= 1.0) {
+        if (send_all(st->fd, ": keepalive\n\n", 13) != 0) {
+            st->write_err = 1;
+            return 1;
+        }
+        st->last_ka_t = elapsed_sec;
+    }
+
     if (!st->in_think) {
         return process_content_bytes(st, piece, piece_len);
     }
@@ -1597,13 +1740,16 @@ static void handle_generation(srv_ctx_t *srv, int fd, const char *body, int is_a
     gp.max_tokens       = req.has_max_tokens ? req.max_tokens       : (enable_think ? 16384 : 8192);
     gp.seed             = req.seed;
 
-    sbuf_t prompt_str; sb_init(&prompt_str, 4096);
-    format_qwen4_prompt(&req, enable_think, &prompt_str);
-
     uint32_t max_ctx = q4_engine_max_ctx(srv->eng);
     int32_t *prompt_ids = malloc((size_t)max_ctx * sizeof(int32_t));
-    size_t n_prompt = q4_engine_tokenize(srv->eng, prompt_str.data, prompt_ids, max_ctx);
-    sb_free(&prompt_str);
+    size_t n_prompt = tokenize_qwen4_prompt(srv->eng, &req, enable_think, prompt_ids, max_ctx);
+    if (n_prompt == 0 || n_prompt + 4 >= max_ctx) {
+        free(prompt_ids);
+        const char *err = "{\"error\":{\"message\":\"Prompt exceeds context window or is empty\"}}";
+        send_http_resp(fd, 400, "Bad Request", "application/json", err, strlen(err));
+        chat_req_free(&req);
+        return;
+    }
 
     stream_state_t st;
     memset(&st, 0, sizeof(st));

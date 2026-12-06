@@ -1713,7 +1713,7 @@ kernel void q4_qsa_pool_k(
         #pragma unroll
         for (uint j = 0; j < 4; ++j) {
             uint p = b * 4 + j;
-            sum += (p < pos0) ? k_tail[ulong(p & 3u) * 128 + tid] : k_raw[ulong(p - pos0) * 128 + tid];
+            sum += (p < pos0) ? k_tail[ulong(p & 31u) * 128 + tid] : k_raw[ulong(p - pos0) * 128 + tid];
         }
         float mean_v = 0.25f * sum;
         float sq = simd_sum(mean_v * mean_v);
@@ -1733,12 +1733,27 @@ kernel void q4_qsa_pool_k(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         k_pool[ulong(b) * 128 + tid] = half(buf[tid]);
-    } else if (tgpig == n_new) {
-        uint rem = end_pos & 3u;
-        for (uint j = 0; j < rem; ++j) {
-            uint p = b_end * 4 + j;
-            if (p >= pos0) k_tail[ulong(j) * 128 + tid] = k_raw[ulong(p - pos0) * 128 + tid];
+    } else if (tgpig == n_new && M <= 28u) {
+        /* Small batches (speculative decode / verify, M <= 28): [(pos0 & ~3u)..pos0-1]
+           and [pos0..end_pos-1] are disjoint mod 32, so saving all M raw keys into
+           the 32-slot ring is race-free and preserves exact tails on draft rejections. */
+        for (uint p = pos0; p < end_pos; ++p) {
+            k_tail[ulong(p & 31u) * 128 + tid] = k_raw[ulong(p - pos0) * 128 + tid];
         }
+    }
+}
+
+kernel void q4_qsa_save_tail(
+    constant     uint  *cfg    [[buffer(0)]],
+    device const float *k_raw  [[buffer(1)]],
+    device       float *k_tail [[buffer(2)]],
+    ushort tid                 [[thread_index_in_threadgroup]])
+{
+    uint pos0 = cfg[0], M = cfg[1];
+    uint end_pos = pos0 + M;
+    uint p_start = (M > 32u) ? (end_pos - 32u) : pos0;
+    for (uint p = p_start; p < end_pos; ++p) {
+        k_tail[ulong(p & 31u) * 128 + tid] = k_raw[ulong(p - pos0) * 128 + tid];
     }
 }
 

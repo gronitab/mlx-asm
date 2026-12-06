@@ -903,7 +903,7 @@ typedef struct {
     void    *ssm;      /* 30 * 32 * 128 * 128 * 4 = 62.9 MB */
     void    *conv;     /* 30 * 3 * 8192 * 4 = 2.95 MB */
     void    *ple_hist; /* 32 * 8192 * 4 = 1.05 MB */
-    void    *qsa_tail; /* 10 * 4 * 128 * 4 = 20 KB */
+    void    *qsa_tail; /* 10 * 32 * 128 * 4 = 160 KB (32-slot rollback-safe ring) */
     void    *df_k;     /* 5 * 2048 * 256 * 2 = 5.24 MB */
     void    *df_v;     /* 5 * 2048 * 256 * 2 = 5.24 MB */
 } q4_ckpt_t;
@@ -1076,6 +1076,7 @@ static int q4_engine_build_gen_block(
     id<MTLComputePipelineState> p_pf_shexp_dn_q4a = q4_pso(dev, pflib, @"q4_pf_shexp_dn_q4a");
     id<MTLComputePipelineState> p_pf_moe_red     = q4_pso(dev, pflib, @"q4_pf_moe_red_vec");
     id<MTLComputePipelineState> p_qsa_pool_k     = q4_pso(dev, pflib, @"q4_qsa_pool_k");
+    id<MTLComputePipelineState> p_qsa_save_tail  = q4_pso(dev, pflib, @"q4_qsa_save_tail");
     id<MTLComputePipelineState> p_qsa_q_rope     = q4_pso(dev, pflib, @"q4_qsa_q_norm_rope");
     id<MTLComputePipelineState> p_qsa_score      = q4_pso(dev, pflib, @"q4_qsa_score");
     id<MTLComputePipelineState> p_qsa_top512     = q4_pso(dev, pflib, @"q4_qsa_top512");
@@ -1361,7 +1362,7 @@ static int q4_engine_build_gen_block(
     NSMutableArray<id<MTLBuffer>> *b_idx_k_tail = [NSMutableArray arrayWithCapacity:10];
     for (int a = 0; a < 10; a++) {
         [b_idx_k_pool addObject:q4_alloc_lazy(dev, (size_t)max_pools * 128 * sizeof(uint16_t))];
-        [b_idx_k_tail addObject:q4_alloc(dev, 4 * 128 * sizeof(float))];
+        [b_idx_k_tail addObject:q4_alloc(dev, 32 * 128 * sizeof(float))];
     }
     id<MTLBuffer> b_qsa_k_raw  = q4_alloc_lazy(dev, (size_t)PF_MAX * 128 * sizeof(float));
     id<MTLBuffer> b_qsa_q_raw  = q4_alloc_lazy(dev, (size_t)PF_MAX * 512 * sizeof(float));
@@ -1812,7 +1813,7 @@ static int q4_engine_build_gen_block(
     const size_t SZ_SSM   = (size_t)30 * 32 * 128 * 128 * (use_ssm_f16 ? sizeof(uint16_t) : sizeof(float));
     const size_t SZ_CONV  = (size_t)30 * 3 * 8192 * sizeof(float);
     const size_t SZ_PLE   = (size_t)32 * 8192 * sizeof(float);
-    const size_t SZ_TAIL  = (size_t)10 * 4 * 128 * sizeof(float);
+    const size_t SZ_TAIL  = (size_t)10 * 32 * 128 * sizeof(float);
     const size_t SZ_DF_KV = (size_t)5 * 2048 * 256 * sizeof(uint16_t);
     uint8_t *seen_buf     = calloc(248320, 1);
     int32_t *seen_list    = calloc((size_t)max_ctx + 64, sizeof(int32_t));
@@ -2378,8 +2379,7 @@ static int q4_engine_build_gen_block(
                         [enc dispatchThreadgroups:MTLSizeMake(16, nt, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                     }
                     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-                    if (L->idx_k_proj.buf && max_ctx > 2048 && pos0 + nt <= 2048 &&
-                        (((pos0 + nt) >> 2) > (pos0 >> 2) || ((pos0 + nt) & 3u))) {
+                    if (L->idx_k_proj.buf && max_ctx > 2048 && pos0 + nt <= 2048) {
                         uint32_t kp_cfg[2] = {pos0, nt};
                         uint32_t n_new_p = ((pos0 + nt) >> 2) - (pos0 >> 2);
                         [enc setComputePipelineState:p_qsa_pool_k];
@@ -3250,8 +3250,8 @@ static int q4_engine_build_gen_block(
         memcpy(c->conv, [b_gdn_conv_all contents], SZ_CONV);
         memcpy(c->ple_hist, [b_ple_hist contents], SZ_PLE);
         for (int a = 0; a < 10; a++) {
-            memcpy((uint8_t *)c->qsa_tail + (size_t)a * 4 * 128 * sizeof(float),
-                   [b_idx_k_tail[a] contents], 4 * 128 * sizeof(float));
+            memcpy((uint8_t *)c->qsa_tail + (size_t)a * 32 * 128 * sizeof(float),
+                   [b_idx_k_tail[a] contents], 32 * 128 * sizeof(float));
         }
         for (int il = 0; il < 5; il++) {
             memcpy((uint8_t *)c->df_k + (size_t)il * 2048 * 256 * sizeof(uint16_t),
@@ -3338,7 +3338,7 @@ static int q4_engine_build_gen_block(
             memset([b_gdn_ssm[0] contents], 0, SZ_SSM);
             memset([b_gdn_conv_all contents], 0, SZ_CONV);
             memset([b_ple_hist contents], 0, SZ_PLE);
-            for (int a = 0; a < 10; a++) memset([b_idx_k_tail[a] contents], 0, 4 * 128 * sizeof(float));
+            for (int a = 0; a < 10; a++) memset([b_idx_k_tail[a] contents], 0, 32 * 128 * sizeof(float));
             for (size_t off = 0; off + 1 < blen; ) {
                 uint32_t nt = (uint32_t)((blen - 1 - off < step_nt) ? (blen - 1 - off) : step_nt);
                 fill_ple_parallel(etoks + blk + off, nt);
@@ -3395,8 +3395,8 @@ static int q4_engine_build_gen_block(
         memcpy([b_ple_hist contents], c->ple_hist, SZ_PLE);
         for (int a = 0; a < 10; a++) {
             memcpy([b_idx_k_tail[a] contents],
-                   (uint8_t *)c->qsa_tail + (size_t)a * 4 * 128 * sizeof(float),
-                   4 * 128 * sizeof(float));
+                   (uint8_t *)c->qsa_tail + (size_t)a * 32 * 128 * sizeof(float),
+                   32 * 128 * sizeof(float));
         }
         for (int il = 0; il < 5; il++) {
             memcpy([b_df_k_cache[il] contents],
@@ -3413,7 +3413,7 @@ static int q4_engine_build_gen_block(
         memset([b_gdn_ssm[0] contents], 0, SZ_SSM);
         memset([b_gdn_conv_all contents], 0, SZ_CONV);
         memset([b_ple_hist contents], 0, SZ_PLE);
-        for (int a = 0; a < 10; a++) memset([b_idx_k_tail[a] contents], 0, 4 * 128 * sizeof(float));
+        for (int a = 0; a < 10; a++) memset([b_idx_k_tail[a] contents], 0, 32 * 128 * sizeof(float));
         pos = 0;
     }
     verify_gpu_sec = 0.0; draft_gpu_sec = 0.0; ple_sec = 0.0;
@@ -3625,15 +3625,26 @@ static int q4_engine_build_gen_block(
                 if (L->idx_k_proj.buf) {
                     uint32_t kp_cfg[2] = {pos, M};
                     uint32_t n_new_p = ((pos + M) >> 2) - (pos >> 2);
-                    [enc setComputePipelineState:p_qsa_pool_k];
+                    uint32_t n_tg = n_new_p + (M <= 28u ? 1u : 0u);
+                    if (n_tg > 0) {
+                        [enc setComputePipelineState:p_qsa_pool_k];
+                        [enc setBytes:kp_cfg length:8 atIndex:0];
+                        [enc setBuffer:b_qsa_k_raw offset:0 atIndex:1];
+                        [enc setBuffer:b_idx_k_tail[ai] offset:0 atIndex:2];
+                        [enc setBuffer:L->idx_k_norm.buf offset:L->idx_k_norm.off atIndex:3];
+                        [enc setBuffer:b_idx_k_pool[ai] offset:0 atIndex:4];
+                        [enc dispatchThreadgroups:MTLSizeMake(n_tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    }
+                }
+                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                if (L->idx_k_proj.buf && M > 28u) {
+                    uint32_t kp_cfg[2] = {pos, M};
+                    [enc setComputePipelineState:p_qsa_save_tail];
                     [enc setBytes:kp_cfg length:8 atIndex:0];
                     [enc setBuffer:b_qsa_k_raw offset:0 atIndex:1];
                     [enc setBuffer:b_idx_k_tail[ai] offset:0 atIndex:2];
-                    [enc setBuffer:L->idx_k_norm.buf offset:L->idx_k_norm.off atIndex:3];
-                    [enc setBuffer:b_idx_k_pool[ai] offset:0 atIndex:4];
-                    [enc dispatchThreadgroups:MTLSizeMake(n_new_p + 1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 }
-                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
                 if (pos + M <= 2048 || !L->idx_q_proj.buf) {
                     uint32_t gcfg[2] = {pos, M};
@@ -5346,6 +5357,10 @@ const char *q4_engine_quant_name(const q4_engine_t *eng) { return (eng && eng->q
 int q4_engine_quant_bits(const q4_engine_t *eng) { return (eng && eng->quant_bits > 0) ? eng->quant_bits : 8; }
 size_t q4_engine_tokenize(const q4_engine_t *eng, const char *text, int32_t *out_ids, size_t max_out) {
     return eng ? ai_tokenizer_encode(&eng->tok, text, out_ids, max_out) : 0;
+}
+size_t q4_engine_tokenize_ex(const q4_engine_t *eng, const char *text, size_t len,
+                             int32_t *out_ids, size_t max_out, int allow_special) {
+    return eng ? ai_tokenizer_encode_ex(&eng->tok, text, len, out_ids, max_out, allow_special) : 0;
 }
 size_t q4_engine_detokenize(const q4_engine_t *eng, int32_t id, char *buf, size_t cap) {
     return eng ? ai_tokenizer_decode_piece(&eng->tok, id, buf, cap) : 0;

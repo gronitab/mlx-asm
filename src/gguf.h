@@ -45,6 +45,7 @@ typedef struct {
 
     uint32_t bos_id;
     uint32_t eos_id;
+    char     tok_pre[32];
 
     /* Tensors */
     uint64_t n_tensors;

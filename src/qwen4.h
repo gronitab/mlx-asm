@@ -46,6 +46,8 @@ const char  *q4_engine_quant_name(const q4_engine_t *eng);
 int          q4_engine_quant_bits(const q4_engine_t *eng);
 size_t       q4_engine_tokenize(const q4_engine_t *eng, const char *text,
                                 int32_t *out_ids, size_t max_out);
+size_t       q4_engine_tokenize_ex(const q4_engine_t *eng, const char *text, size_t len,
+                                   int32_t *out_ids, size_t max_out, int allow_special);
 size_t       q4_engine_detokenize(const q4_engine_t *eng, int32_t id,
                                   char *buf, size_t cap);
 
