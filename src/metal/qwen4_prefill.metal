@@ -3653,8 +3653,9 @@ kernel void q4_qsa_score_batched_nt(
     ushort simd                 [[simdgroup_index_in_threadgroup]],
     ushort lane                 [[thread_index_in_simdgroup]])
 {
-    uint pos0 = cfg[0], stride = cfg[1], nt = cfg[2];
-    uint max_pool = (pos0 + nt - 1u) >> 2u;
+    bool fixed_p = (cfg[0] & 0x80000000u) != 0u;
+    uint pos0 = cfg[0] & 0x7FFFFFFFu, stride = cfg[1], nt = cfg[2];
+    uint max_pool = fixed_p ? (pos0 >> 2u) : ((pos0 + nt - 1u) >> 2u);
     const float sc = rsqrt(128.0f);
     threadgroup float4 sq[8][4][32]; /* 16 KB -> fits 2 TGs/core cleanly! */
     for (uint t0 = 0u; t0 < nt; t0 += 8u) {
@@ -3703,7 +3704,9 @@ kernel void q4_qsa_top512_fine(
     ushort simd                   [[simdgroup_index_in_threadgroup]],
     ushort lane                   [[thread_index_in_simdgroup]])
 {
-    uint pos0 = cfg[0], stride = cfg[1], n_pool = (pos0 + tok) >> 2u;
+    bool fixed_p = (cfg[0] & 0x80000000u) != 0u;
+    uint pos0 = cfg[0] & 0x7FFFFFFFu, stride = cfg[1];
+    uint n_pool = fixed_p ? (pos0 >> 2u) : ((pos0 + tok) >> 2u);
     device uint *dst = sel_pools + ulong(tok) * 512u;
     if (n_pool <= 512u) { for (uint i = tid; i < n_pool; i += 256u) dst[i] = i; return; }
     device const float *sc = scores + ulong(tok) * stride;
@@ -3985,9 +3988,11 @@ kernel void q4_gqa_attn_qsa_8h_fp32_sp8(
     uint i_beg = sp_id * chunk;
     uint i_end = min(n_sel, i_beg + chunk);
     const float scale = 1.0f / 16.0f;
+    const float LOG2E = 1.44269504089f;
+    const float LN2   = 0.69314718056f;
 
     ulong qb = ulong(tok) * 1024u + h * 64u;
-    float4 q0 = q[qb + lane], q1 = q[qb + lane + 32u];
+    float4 q0 = q[qb + lane] * (scale * LOG2E), q1 = q[qb + lane + 32u] * (scale * LOG2E);
     float4 acc0 = float4(0.0f), acc1 = float4(0.0f);
     float m = -1e30f, l = 0.0f;
     device const uint *sp = sel_pools + ulong(tok) * 512u;
@@ -4013,17 +4018,24 @@ kernel void q4_gqa_attn_qsa_8h_fp32_sp8(
             sk[nbuf][kt][kd] = k_cache[bn];
             sv[nbuf][kt][kd] = v_cache[bn];
         }
-        #pragma unroll
-        for (uint j = 0u; j < 4u; ++j) {
-            float4 k0 = float4(sk[buf][j][lane]), k1 = float4(sk[buf][j][lane + 32u]);
-            float s = simd_sum(dot(q0, k0) + dot(q1, k1)) * scale;
-            float m_new = max(m, s);
-            float alpha = exp(m - m_new), p = exp(s - m_new);
-            l = l * alpha + p;
-            acc0 = fma(float4(sv[buf][j][lane]),       p, acc0 * alpha);
-            acc1 = fma(float4(sv[buf][j][lane + 32u]), p, acc1 * alpha);
-            m = m_new;
-        }
+        /* Block-of-4 FlashAttention-2 exp2 online softmax: 4x fewer acc rescales & exp calls, 4x dot ILP! */
+        float s0 = simd_sum(dot(q0, float4(sk[buf][0][lane])) + dot(q1, float4(sk[buf][0][lane + 32u])));
+        float s1 = simd_sum(dot(q0, float4(sk[buf][1][lane])) + dot(q1, float4(sk[buf][1][lane + 32u])));
+        float s2 = simd_sum(dot(q0, float4(sk[buf][2][lane])) + dot(q1, float4(sk[buf][2][lane + 32u])));
+        float s3 = simd_sum(dot(q0, float4(sk[buf][3][lane])) + dot(q1, float4(sk[buf][3][lane + 32u])));
+        float m_new = max(m, max(max(s0, s1), max(s2, s3)));
+        float alpha = exp2(m - m_new);
+        float p0 = exp2(s0 - m_new), p1 = exp2(s1 - m_new), p2 = exp2(s2 - m_new), p3 = exp2(s3 - m_new);
+        l = l * alpha + (p0 + p1) + (p2 + p3);
+        acc0 = fma(float4(sv[buf][0][lane]),       p0, acc0 * alpha);
+        acc1 = fma(float4(sv[buf][0][lane + 32u]), p0, acc1 * alpha);
+        acc0 = fma(float4(sv[buf][1][lane]),       p1, acc0);
+        acc1 = fma(float4(sv[buf][1][lane + 32u]), p1, acc1);
+        acc0 = fma(float4(sv[buf][2][lane]),       p2, acc0);
+        acc1 = fma(float4(sv[buf][2][lane + 32u]), p2, acc1);
+        acc0 = fma(float4(sv[buf][3][lane]),       p3, acc0);
+        acc1 = fma(float4(sv[buf][3][lane + 32u]), p3, acc1);
+        m = m_new;
         buf = nbuf;
     }
     if (sp_id == 7u) {
@@ -4037,9 +4049,9 @@ kernel void q4_gqa_attn_qsa_8h_fp32_sp8(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint j = 0u; j < tn; ++j) {
             float4 k0 = float4(sk[0][j][lane]), k1 = float4(sk[0][j][lane + 32u]);
-            float s = simd_sum(dot(q0, k0) + dot(q1, k1)) * scale;
+            float s = simd_sum(dot(q0, k0) + dot(q1, k1));
             float m_new = max(m, s);
-            float alpha = exp(m - m_new), p = exp(s - m_new);
+            float alpha = exp2(m - m_new), p = exp2(s - m_new);
             l = l * alpha + p;
             acc0 = fma(float4(sv[0][j][lane]),       p, acc0 * alpha);
             acc1 = fma(float4(sv[0][j][lane + 32u]), p, acc1 * alpha);
@@ -4049,7 +4061,7 @@ kernel void q4_gqa_attn_qsa_8h_fp32_sp8(
     ulong idx = (ulong(sp_id) * 16u + tok) * 16u + h;
     p_o[idx * 64u + lane]       = acc0;
     p_o[idx * 64u + lane + 32u] = acc1;
-    if (lane == 0u) { p_ml[idx * 2u + 0u] = m; p_ml[idx * 2u + 1u] = l; }
+    if (lane == 0u) { p_ml[idx * 2u + 0u] = (l > 0.0f) ? (m * LN2) : -1e30f; p_ml[idx * 2u + 1u] = l; }
 }
 
 kernel void q4_gqa_qsa_combine8(
@@ -4685,8 +4697,9 @@ kernel void q4_qsa_score_mma_nt(
     ushort lane                 [[thread_index_in_simdgroup]])
 {
     (void)lane;
-    uint pos0 = cfg[0], stride = cfg[1], nt = cfg[2];
-    uint max_pool = (pos0 + nt - 1u) >> 2u;
+    bool fixed_p = (cfg[0] & 0x80000000u) != 0u;
+    uint pos0 = cfg[0] & 0x7FFFFFFFu, stride = cfg[1], nt = cfg[2];
+    uint max_pool = fixed_p ? (pos0 >> 2u) : ((pos0 + nt - 1u) >> 2u);
     const float sc = rsqrt(128.0f);
     threadgroup float sq[4][128][8]; /* 16 KB */
     threadgroup float sk[8][128];    /*  4 KB */
@@ -4734,7 +4747,8 @@ kernel void q4_qsa_score_mma_nt(
                           + (max(0.0f, s_out[2][tid]) + max(0.0f, s_out[3][tid]));
                 uint bp = b0 + (tid >> 3u);
                 uint tk = tid & 7u;
-                if (tk < tn && bp < ((pos0 + t0 + tk) >> 2u)) {
+                uint tok_pools = fixed_p ? (pos0 >> 2u) : ((pos0 + t0 + tk) >> 2u);
+                if (tk < tn && bp < tok_pools) {
                     scores[ulong(t0 + tk) * stride + bp] = tot * sc;
                 }
             }
@@ -4914,6 +4928,201 @@ kernel void q4_gqa_attn_qsa_union_fp32_sp8(
         if (lane == 0u) {
             p_ml[idx0 * 2u + 0u] = m0; p_ml[idx0 * 2u + 1u] = l0;
             p_ml[idx1 * 2u + 0u] = m1; p_ml[idx1 * 2u + 1u] = l1;
+        }
+    }
+}
+
+/* ============================================================================
+ * Lossless Speculative Tree Verification QSA Kernels (100% Exact!)
+ * ============================================================================ */
+struct q4_tree_cfg_t {
+    uint nt;
+    uint pos0;
+    uint parent[16];
+    uint depth[16];
+    uint anc_mask[16];
+    int  conv_src[16][3];
+    int  ple_src[16][3];
+    uint gdn_order[16];
+    uint gdn_restore[16];
+    uint gdn_save[16];
+};
+
+struct q4_tree_commit_t {
+    uint n_acc;
+    uint pos0;
+    uint acc_path[16];
+    int  conv_final[3];
+};
+
+kernel void q4_qsa_q_norm_rope_tree(
+    device const q4_tree_cfg_t *tcfg [[buffer(0)]],
+    device const float         *q_in [[buffer(1)]],
+    device const float         *w_qn [[buffer(2)]],
+    device       float         *q_o  [[buffer(3)]],
+    uint2  tgpig                     [[threadgroup_position_in_grid]],
+    ushort tid                       [[thread_index_in_threadgroup]],
+    ushort simd                      [[simdgroup_index_in_threadgroup]],
+    ushort lane                      [[thread_index_in_simdgroup]])
+{
+    uint h = tgpig.x, t = tgpig.y;
+    uint pos = tcfg->pos0 + tcfg->depth[t];
+    float v = q_in[ulong(t) * 512u + h * 128u + tid];
+    float sq = simd_sum(v * v);
+    threadgroup float ps[4];
+    if (lane == 0u) ps[simd] = sq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = rsqrt((ps[0] + ps[1] + ps[2] + ps[3]) / 128.0f + 1e-6f);
+    threadgroup float buf[128];
+    buf[tid] = v * inv * w_qn[tid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 32u) {
+        float freq = pow(10000000.0f, -2.0f * float(tid) / 64.0f);
+        float ang = float(pos) * freq;
+        float cs = cos(ang), sn = sin(ang);
+        float x0 = buf[tid], x1 = buf[tid + 32u];
+        buf[tid] = x0 * cs - x1 * sn; buf[tid + 32u] = x0 * sn + x1 * cs;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    q_o[ulong(t) * 512u + h * 128u + tid] = buf[tid];
+}
+
+/* Tree-Aware Block-of-4 exp2 FlashAttention-2 QSA GQA (Grid: (2, nt, 8) x 256 threads) */
+kernel void q4_gqa_attn_qsa_8h_tree_sp8(
+    device const q4_tree_cfg_t *tcfg      [[buffer(0)]],
+    device const float4        *q         [[buffer(1)]],
+    device const half4         *k_cache   [[buffer(2)]],
+    device const half4         *v_cache   [[buffer(3)]],
+    device const uint          *sel_pools [[buffer(4)]],
+    device       float4        *p_o       [[buffer(5)]],
+    device       float         *p_ml      [[buffer(6)]],
+    uint3  tgpig                          [[threadgroup_position_in_grid]],
+    ushort tid                            [[thread_index_in_threadgroup]],
+    ushort simd                           [[simdgroup_index_in_threadgroup]],
+    ushort lane                           [[thread_index_in_simdgroup]])
+{
+    uint kvh = tgpig.x, tok = tgpig.y, sp_id = tgpig.z;
+    uint h = kvh * 8u + simd;
+    uint pos0 = tcfg->pos0, nt = tcfg->nt;
+    uint n_pool = pos0 >> 2u, n_sel = min(n_pool, 512u), tail0 = n_pool << 2u;
+    uint chunk = (n_sel + 7u) >> 3u;
+    uint i_beg = sp_id * chunk;
+    uint i_end = min(n_sel, i_beg + chunk);
+    const float scale = 1.0f / 16.0f;
+    const float LOG2E = 1.44269504089f;
+    const float LN2   = 0.69314718056f;
+
+    ulong qb = ulong(tok) * 1024u + h * 64u;
+    float4 q0 = q[qb + lane] * (scale * LOG2E), q1 = q[qb + lane + 32u] * (scale * LOG2E);
+    float4 acc0 = float4(0.0f), acc1 = float4(0.0f);
+    float m = -1e30f, l = 0.0f;
+    device const uint *sp = sel_pools + ulong(tok) * 512u;
+
+    threadgroup half4 sk[2][4][64];
+    threadgroup half4 sv[2][4][64];
+    uint kt = tid >> 6u;
+    uint kd = tid & 63u;
+
+    uint buf = 0u;
+    if (i_beg < i_end) {
+        uint kv_t = (sp[i_beg] << 2u) + kt;
+        ulong base = (ulong(kv_t) * 2u + kvh) * 64u + kd;
+        sk[0][kt][kd] = k_cache[base];
+        sv[0][kt][kd] = v_cache[base];
+    }
+    for (uint i = i_beg; i < i_end; ++i) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint nbuf = buf ^ 1u;
+        if (i + 1u < i_end) {
+            uint kv_n = (sp[i + 1u] << 2u) + kt;
+            ulong bn = (ulong(kv_n) * 2u + kvh) * 64u + kd;
+            sk[nbuf][kt][kd] = k_cache[bn];
+            sv[nbuf][kt][kd] = v_cache[bn];
+        }
+        float s0 = simd_sum(dot(q0, float4(sk[buf][0][lane])) + dot(q1, float4(sk[buf][0][lane + 32u])));
+        float s1 = simd_sum(dot(q0, float4(sk[buf][1][lane])) + dot(q1, float4(sk[buf][1][lane + 32u])));
+        float s2 = simd_sum(dot(q0, float4(sk[buf][2][lane])) + dot(q1, float4(sk[buf][2][lane + 32u])));
+        float s3 = simd_sum(dot(q0, float4(sk[buf][3][lane])) + dot(q1, float4(sk[buf][3][lane + 32u])));
+        float m_new = max(m, max(max(s0, s1), max(s2, s3)));
+        float alpha = exp2(m - m_new);
+        float p0 = exp2(s0 - m_new), p1 = exp2(s1 - m_new), p2 = exp2(s2 - m_new), p3 = exp2(s3 - m_new);
+        l = l * alpha + (p0 + p1) + (p2 + p3);
+        acc0 = fma(float4(sv[buf][0][lane]),       p0, acc0 * alpha);
+        acc1 = fma(float4(sv[buf][0][lane + 32u]), p0, acc1 * alpha);
+        acc0 = fma(float4(sv[buf][1][lane]),       p1, acc0);
+        acc1 = fma(float4(sv[buf][1][lane + 32u]), p1, acc1);
+        acc0 = fma(float4(sv[buf][2][lane]),       p2, acc0);
+        acc1 = fma(float4(sv[buf][2][lane + 32u]), p2, acc1);
+        acc0 = fma(float4(sv[buf][3][lane]),       p3, acc0);
+        acc1 = fma(float4(sv[buf][3][lane + 32u]), p3, acc1);
+        m = m_new;
+        buf = nbuf;
+    }
+    if (sp_id == 7u) {
+        /* 1) Partial prefix tail [tail0 .. pos0 - 1] (0..3 tokens) */
+        uint ptail = pos0 - tail0;
+        if (ptail > 0u) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (kt < ptail) {
+                ulong base = (ulong(tail0 + kt) * 2u + kvh) * 64u + kd;
+                sk[0][kt][kd] = k_cache[base];
+                sv[0][kt][kd] = v_cache[base];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint j = 0u; j < ptail; ++j) {
+                float s = simd_sum(dot(q0, float4(sk[0][j][lane])) + dot(q1, float4(sk[0][j][lane + 32u])));
+                float m_new = max(m, s);
+                float alpha = exp2(m - m_new), p = exp2(s - m_new);
+                l = l * alpha + p;
+                acc0 = fma(float4(sv[0][j][lane]),       p, acc0 * alpha);
+                acc1 = fma(float4(sv[0][j][lane + 32u]), p, acc1 * alpha);
+                m = m_new;
+            }
+        }
+        /* 2) Tree ancestors among [pos0 .. pos0 + nt - 1] via anc_mask[tok] */
+        uint mask = tcfg->anc_mask[tok];
+        for (uint j = 0u; j < nt; ++j) {
+            if ((mask & (1u << j)) == 0u) continue;
+            ulong base = (ulong(pos0 + j) * 2u + kvh) * 64u;
+            float4 k0 = float4(k_cache[base + lane]), k1 = float4(k_cache[base + lane + 32u]);
+            float s = simd_sum(dot(q0, k0) + dot(q1, k1));
+            float m_new = max(m, s);
+            float alpha = exp2(m - m_new), p = exp2(s - m_new);
+            l = l * alpha + p;
+            acc0 = fma(float4(v_cache[base + lane]),       p, acc0 * alpha);
+            acc1 = fma(float4(v_cache[base + lane + 32u]), p, acc1 * alpha);
+            m = m_new;
+        }
+    }
+    ulong idx = (ulong(sp_id) * 16u + tok) * 16u + h;
+    p_o[idx * 64u + lane]       = acc0;
+    p_o[idx * 64u + lane + 32u] = acc1;
+    if (lane == 0u) { p_ml[idx * 2u + 0u] = (l > 0.0f) ? (m * LN2) : -1e30f; p_ml[idx * 2u + 1u] = l; }
+}
+
+/* Hazard-free in-place compaction of accepted tree path K/V & QSA k_raw (0 <= k <= acc_path[k]!)
+   Grid: (2, 1, 1) x 128 threads per attention layer */
+kernel void q4_kv_compact_tree(
+    device const q4_tree_commit_t *tcm      [[buffer(0)]],
+    device       half4            *k_cache  [[buffer(1)]],
+    device       half4            *v_cache  [[buffer(2)]],
+    device       float            *qsa_kraw [[buffer(3)]],
+    uint   kvh                              [[threadgroup_position_in_grid]],
+    ushort tid                              [[thread_index_in_threadgroup]])
+{
+    uint n_acc = tcm->n_acc, pos0 = tcm->pos0;
+    for (uint k = 0u; k < n_acc; ++k) {
+        uint src = tcm->acc_path[k];
+        if (src != k) {
+            if (tid < 64u) {
+                ulong db = (ulong(pos0 + k)   * 2u + kvh) * 64u + tid;
+                ulong sb = (ulong(pos0 + src) * 2u + kvh) * 64u + tid;
+                k_cache[db] = k_cache[sb];
+                v_cache[db] = v_cache[sb];
+            }
+            if (kvh == 0u) {
+                qsa_kraw[ulong(k) * 128u + tid] = qsa_kraw[ulong(src) * 128u + tid];
+            }
         }
     }
 }
