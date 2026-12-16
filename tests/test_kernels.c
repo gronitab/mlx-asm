@@ -95,6 +95,55 @@ static int test_matvec_q8_0(void)
     return failures;
 }
 
+static int test_matmul_q8_0_b4(void)
+{
+    const size_t shapes[][2] = {
+        {1, 32}, {3, 64}, {7, 128}, {65, 256}, {256, 1024}
+    };
+    int failures = 0;
+    for (size_t k = 0; k < sizeof(shapes) / sizeof(shapes[0]); k++) {
+        size_t rows = shapes[k][0];
+        size_t cols = shapes[k][1];
+        size_t nb = cols / AI_QK8_0;
+        size_t stride = rows + 7;
+
+        float *Wf = alloc_random_f32(rows * cols, 250 + (unsigned)k);
+        float *Xf = alloc_random_f32(4 * cols, 350 + (unsigned)k);
+        ai_block_q8_0 *Wq = malloc(rows * nb * sizeof(ai_block_q8_0));
+        ai_block_q8_0 *Xq = malloc(4 * nb * sizeof(ai_block_q8_0));
+        ai_quantize_q8_0(Wf, Wq, rows * cols);
+        for (int t = 0; t < 4; t++) {
+            ai_quantize_q8_0(Xf + (size_t)t * cols, Xq + (size_t)t * nb, cols);
+        }
+
+        float *ref = calloc(4 * stride, sizeof(float));
+        float *got = calloc(4 * stride, sizeof(float));
+        float *got_mt = calloc(4 * stride, sizeof(float));
+
+        for (int t = 0; t < 4; t++) {
+            ref_matvec_q8_0(ref + (size_t)t * stride, Wq, Xq + (size_t)t * nb, rows, nb);
+        }
+        ai_matmul_q8_0_b4(got, Wq, Xq, rows, nb, stride);
+        ai_matmul_q8_0_b4_mt(got_mt, Wq, Xq, rows, nb, stride, 4);
+
+        float tol = 1e-4f * (float)(cols + 1);
+        float d1 = 0.0f, d2 = 0.0f;
+        for (int t = 0; t < 4; t++) {
+            float e1 = max_abs_diff(ref + (size_t)t * stride, got + (size_t)t * stride, rows);
+            float e2 = max_abs_diff(ref + (size_t)t * stride, got_mt + (size_t)t * stride, rows);
+            if (e1 > d1) d1 = e1;
+            if (e2 > d2) d2 = e2;
+        }
+        int ok = (d1 <= tol) && (d2 <= tol);
+        printf("matmul_q8_b4 %3zux%-4zu  max_diff=%.2e  mt_diff=%.2e  %s\n",
+               rows, cols, d1, d2, ok ? "ok" : "FAIL");
+        failures += !ok;
+
+        free(Wf); free(Xf); free(Wq); free(Xq); free(ref); free(got); free(got_mt);
+    }
+    return failures;
+}
+
 static int test_rmsnorm_f32(void)
 {
     const size_t sizes[] = {1, 3, 4, 15, 16, 33, 128, 1024, 3072};
@@ -386,6 +435,7 @@ int main(void)
     int failures = 0;
     failures += test_matvec_f32();
     failures += test_matvec_q8_0();
+    failures += test_matmul_q8_0_b4();
     failures += test_rmsnorm_f32();
     failures += test_vec_ops();
 #ifdef AI_HAS_METAL

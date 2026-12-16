@@ -137,8 +137,7 @@ void c_rmsnorm_f32(float *out, const float *x, const float *weight, size_t n, fl
     for (size_t i = 0; i < n; i++) out[i] = x[i] * scale * weight[i];
 }
 
-#ifndef __aarch64__
-/* Portable fallback on non-ARM64 (calls x86-64 AVX2/F16C ai_matvec_q8_0) */
+#if !defined(__aarch64__) && !defined(__x86_64__)
 void ai_matmul_q8_0_b4(float *Y, const ai_block_q8_0 *W, const ai_block_q8_0 *X,
                        size_t rows, size_t nblocks, size_t y_stride)
 {
