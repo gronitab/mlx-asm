@@ -173,46 +173,27 @@ kernel void matvec_q8_0_f32_add_kernel(
     uint lane                            [[thread_index_in_simdgroup]],
     uint sg_per_tg                       [[simdgroups_per_threadgroup]])
 {
-    uint row0 = (tg_id * sg_per_tg + sg_id) * 4;
-    if (row0 >= p.rows) return;
+    uint row = tg_id * sg_per_tg + sg_id;
+    if (row >= p.rows) return;
 
     uint nblocks = p.cols;
-    bool has1 = (row0 + 1) < p.rows;
-    bool has2 = (row0 + 2) < p.rows;
-    bool has3 = (row0 + 3) < p.rows;
-
-    device const block_q8_0 *w0 = W + (size_t)row0 * nblocks;
-    device const block_q8_0 *w1 = has1 ? (W + (size_t)(row0 + 1) * nblocks) : w0;
-    device const block_q8_0 *w2 = has2 ? (W + (size_t)(row0 + 2) * nblocks) : w0;
-    device const block_q8_0 *w3 = has3 ? (W + (size_t)(row0 + 3) * nblocks) : w0;
+    device const block_q8_0 *w0 = W + (size_t)row * nblocks;
     device const float4 *x4 = (device const float4 *)x;
 
     uint ib = lane >> 2;
     uint iq = lane & 3u;
 
-    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
-
+    float acc = 0.0f;
     for (uint b = ib; b < nblocks; b += 8) {
         uint xi = b * 8 + iq * 2;
         float4 x0 = x4[xi];
         float4 x1 = x4[xi + 1];
-
-        acc0 += q8_quarter_dot(w0[b], iq, x0, x1);
-        if (has1) acc1 += q8_quarter_dot(w1[b], iq, x0, x1);
-        if (has2) acc2 += q8_quarter_dot(w2[b], iq, x0, x1);
-        if (has3) acc3 += q8_quarter_dot(w3[b], iq, x0, x1);
+        acc += q8_quarter_dot(w0[b], iq, x0, x1);
     }
 
-    acc0 = simd_sum(acc0);
-    acc1 = simd_sum(acc1);
-    acc2 = simd_sum(acc2);
-    acc3 = simd_sum(acc3);
-
+    acc = simd_sum(acc);
     if (lane == 0) {
-        y[row0] += acc0;
-        if (has1) y[row0 + 1] += acc1;
-        if (has2) y[row0 + 2] += acc2;
-        if (has3) y[row0 + 3] += acc3;
+        y[row] += acc;
     }
 }
 
@@ -245,7 +226,7 @@ kernel void matvec_qkv_rms_q8_0_f32_kernel(
     uint sg_per_tg                       [[simdgroups_per_threadgroup]],
     uint tg_size                         [[threads_per_threadgroup]])
 {
-    uint row0 = (tg_id * sg_per_tg + sg_id) * 4;
+    uint row0 = (tg_id * sg_per_tg + sg_id) * 2;
     uint total = p.q_dim + 2 * p.kv_dim;
 
     /* Fused RMSNorm -> stage normalized x as half4 in 2 KB threadgroup SRAM */
@@ -293,33 +274,25 @@ kernel void matvec_qkv_rms_q8_0_f32_kernel(
     uint nblocks = p.nblocks;
     device const block_q8_0 *w0 = W + (size_t)r * nblocks;
     device const block_q8_0 *w1 = W + (size_t)(r + 1) * nblocks;
-    device const block_q8_0 *w2 = W + (size_t)(r + 2) * nblocks;
-    device const block_q8_0 *w3 = W + (size_t)(r + 3) * nblocks;
 
     uint ib = lane >> 2;
     uint iq = lane & 3u;
 
-    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    float acc0 = 0.0f, acc1 = 0.0f;
     for (uint b = ib; b < nblocks; b += 8) {
         uint xi = b * 8 + iq * 2;
         float4 x0 = xn4[xi];
         float4 x1 = xn4[xi + 1];
         acc0 += q8_quarter_dot(w0[b], iq, x0, x1);
         acc1 += q8_quarter_dot(w1[b], iq, x0, x1);
-        acc2 += q8_quarter_dot(w2[b], iq, x0, x1);
-        acc3 += q8_quarter_dot(w3[b], iq, x0, x1);
     }
 
     acc0 = simd_sum(acc0);
     acc1 = simd_sum(acc1);
-    acc2 = simd_sum(acc2);
-    acc3 = simd_sum(acc3);
 
     if (lane == 0) {
         out[r]     = acc0;
         out[r + 1] = acc1;
-        out[r + 2] = acc2;
-        out[r + 3] = acc3;
     }
 }
 

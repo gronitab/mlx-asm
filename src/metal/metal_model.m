@@ -238,13 +238,13 @@ static inline void enc_matvec_q8_add(id<MTLComputeCommandEncoder> enc, ai_metal_
                                      id<MTLBuffer> y, size_t w_off, id<MTLBuffer> x, uint32_t rows, uint32_t nblocks)
 {
     mv_params_t p = { rows, nblocks };
-    NSUInteger num_tgs = (rows + 7) / 8;
+    NSUInteger num_tgs = (rows + 3) / 4;
     [enc setComputePipelineState:mm->pso_matvec_q8_add];
     [enc setBuffer:y offset:0 atIndex:0];
     [enc setBuffer:mm->gguf_buf offset:w_off atIndex:1];
     [enc setBuffer:x offset:0 atIndex:2];
     [enc setBytes:&p length:sizeof(p) atIndex:3];
-    [enc dispatchThreadgroups:MTLSizeMake(num_tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    [enc dispatchThreadgroups:MTLSizeMake(num_tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 }
 
 static inline void enc_matmul_sg(id<MTLComputeCommandEncoder> enc, ai_metal_model_t *mm,
@@ -320,7 +320,7 @@ static void encode_decode_step(id<MTLComputeCommandEncoder> enc, ai_model_t *m,
         [enc setBuffer:mm->x offset:0 atIndex:6];
         [enc setBuffer:mm->gguf_buf offset:L->off_attn_norm atIndex:7];
         [enc setBytes:&qkvp length:sizeof(qkvp) atIndex:8];
-        [enc dispatchThreadgroups:MTLSizeMake((qkv_rows + 15) / 16, 1, 1)
+        [enc dispatchThreadgroups:MTLSizeMake((qkv_rows + 7) / 8, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
         qk_both_params_t qkp = {
