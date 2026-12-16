@@ -16,7 +16,7 @@
  * simultaneously -> 4x weight reuse and 4x less DRAM traffic during prefill!
  * Uses only caller-saved registers (x0-x15, v0-v7, v16-v31); never touches x18.
  */
-FUNC_START(ai_matmul_q8_0_b4)
+FUNC_START(ai_matmul_q8_0_b4_dotprod)
     cbz     x3, .Lb4_done
 
     /* x_stride = nblocks * 34 */
@@ -112,4 +112,4 @@ FUNC_START(ai_matmul_q8_0_b4)
 
 .Lb4_done:
     ret
-FUNC_END(ai_matmul_q8_0_b4)
+FUNC_END(ai_matmul_q8_0_b4_dotprod)

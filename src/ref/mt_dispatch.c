@@ -5,7 +5,7 @@
 #include <stdlib.h>
 #include "kernels.h"
 
-#define AI_MAX_THREADS 16
+#define AI_MAX_THREADS 64
 #define AI_SPIN_ITERS  200000
 
 static inline void cpu_relax(void)
@@ -22,6 +22,7 @@ typedef enum {
     JOB_F32 = 1,
     JOB_Q8_MULTI = 2,
     JOB_Q8_B4 = 3,
+    JOB_Q4 = 4,
 } job_kind_t;
 
 typedef struct {
@@ -55,6 +56,9 @@ typedef struct {
     size_t q8_nblocks;
     size_t q8_total_rows;
     size_t q8_y_stride;
+    float *q4_y;
+    const ai_block_q4_0 *q4_W;
+    size_t q4_rows;
 } thread_pool_t;
 
 static thread_pool_t g_pool = {
@@ -111,6 +115,17 @@ static void execute_slice(int tid)
         ai_matmul_q8_0_b4(g_pool.projs[0].y + start,
                           g_pool.projs[0].W + start * g_pool.q8_nblocks,
                           g_pool.q8_x, end - start, g_pool.q8_nblocks, g_pool.q8_y_stride);
+    } else if (g_pool.kind == JOB_Q4) {
+        size_t rows = g_pool.q4_rows;
+        size_t chunks = (rows + 3) / 4;
+        size_t per = (chunks + (size_t)nt - 1) / (size_t)nt;
+        size_t start = (size_t)tid * per * 4;
+        if (start >= rows) return;
+        size_t end = start + per * 4;
+        if (end > rows) end = rows;
+        ai_matvec_q4_0(g_pool.q4_y + start,
+                       g_pool.q4_W + start * g_pool.q8_nblocks,
+                       g_pool.q8_x, end - start, g_pool.q8_nblocks);
     }
 }
 
@@ -251,5 +266,21 @@ void ai_matmul_q8_0_b4_mt(float *Y, const ai_block_q8_0 *W, const ai_block_q8_0 
     g_pool.q8_x = X;
     g_pool.q8_nblocks = nblocks;
     g_pool.q8_y_stride = y_stride;
+    pool_run(nthreads);
+}
+
+void ai_matvec_q4_0_mt(float *y, const ai_block_q4_0 *W, const ai_block_q8_0 *x, size_t rows, size_t nblocks, int nthreads)
+{
+    if (nthreads <= 1 || rows < 64) {
+        ai_matvec_q4_0(y, W, x, rows, nblocks);
+        return;
+    }
+    if (nthreads > AI_MAX_THREADS) nthreads = AI_MAX_THREADS;
+    g_pool.kind = JOB_Q4;
+    g_pool.q4_y = y;
+    g_pool.q4_W = W;
+    g_pool.q4_rows = rows;
+    g_pool.q8_x = x;
+    g_pool.q8_nblocks = nblocks;
     pool_run(nthreads);
 }

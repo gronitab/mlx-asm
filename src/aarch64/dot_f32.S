@@ -4,7 +4,7 @@
  * float ai_dot_f32(const float *a, const float *b, size_t n)
  * ARM64 NEON, 4-way unrolled (16 floats/iter)
  */
-FUNC_START(ai_dot_f32)
+FUNC_START(ai_dot_f32_neon)
     movi    v0.4s, #0
     movi    v1.4s, #0
     movi    v2.4s, #0
@@ -56,4 +56,4 @@ FUNC_START(ai_dot_f32)
 
 .Ldot_done:
     ret
-FUNC_END(ai_dot_f32)
+FUNC_END(ai_dot_f32_neon)

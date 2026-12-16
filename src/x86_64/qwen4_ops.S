@@ -36,7 +36,7 @@
  * void ai_iq4nl_dequant_blocks(const void *src, float *dst, size_t nblocks)
  * rdi = src (18B/block), rsi = dst, rdx = nblocks
  */
-FUNC_START(ai_iq4nl_dequant_blocks)
+FUNC_START(ai_iq4nl_dequant_blocks_avx2)
     testq   %rdx, %rdx
     jz      .Lx_iq4_done
     vmovdqa .Lx_iq4nl_lut(%rip), %xmm15
@@ -88,13 +88,13 @@ FUNC_START(ai_iq4nl_dequant_blocks)
 .Lx_iq4_done:
     vzeroupper
     ret
-FUNC_END(ai_iq4nl_dequant_blocks)
+FUNC_END(ai_iq4nl_dequant_blocks_avx2)
 
 /*
  * void ai_q8_0_dequant_mul_f32(const void *src_q8, const float *gate, float *dst, size_t nblocks)
  * rdi = src_q8 (34B/block), rsi = gate, rdx = dst, rcx = nblocks
  */
-FUNC_START(ai_q8_0_dequant_mul_f32)
+FUNC_START(ai_q8_0_dequant_mul_f32_avx2)
     testq   %rcx, %rcx
     jz      .Lx_q8m_done
 
@@ -137,13 +137,13 @@ FUNC_START(ai_q8_0_dequant_mul_f32)
 .Lx_q8m_done:
     vzeroupper
     ret
-FUNC_END(ai_q8_0_dequant_mul_f32)
+FUNC_END(ai_q8_0_dequant_mul_f32_avx2)
 
 /*
  * float ai_q8_0_dot_f32(const void *src_q8, const float *x, size_t nblocks)
  * rdi = src_q8 (34B/block), rsi = x, rdx = nblocks
  */
-FUNC_START(ai_q8_0_dot_f32)
+FUNC_START(ai_q8_0_dot_f32_avx2)
     vxorps  %ymm7, %ymm7, %ymm7
     testq   %rdx, %rdx
     jz      .Lx_q8d_done
@@ -184,13 +184,13 @@ FUNC_START(ai_q8_0_dot_f32)
     vhaddps %xmm0, %xmm0, %xmm0
     vzeroupper
     ret
-FUNC_END(ai_q8_0_dot_f32)
+FUNC_END(ai_q8_0_dot_f32_avx2)
 
 /*
  * void ai_bf16_to_q8_0_blocks(const uint16_t *src_bf16, void *dst_q8, size_t nblocks)
  * rdi = src_bf16 (64B/block), rsi = dst_q8 (34B/block), rdx = nblocks
  */
-FUNC_START(ai_bf16_to_q8_0_blocks)
+FUNC_START(ai_bf16_to_q8_0_blocks_avx2)
     testq   %rdx, %rdx
     jz      .Lx_bf_done
     vmovdqa .Lx_abs_mask(%rip), %ymm14
@@ -273,13 +273,13 @@ FUNC_START(ai_bf16_to_q8_0_blocks)
 .Lx_bf_done:
     vzeroupper
     ret
-FUNC_END(ai_bf16_to_q8_0_blocks)
+FUNC_END(ai_bf16_to_q8_0_blocks_avx2)
 
 /*
  * void ai_q8_0_to_q4_0_blocks(const void *src_q8, void *dst_q4, size_t nblocks)
  * rdi = src_q8 (34B/block), rsi = dst_q4 (18B/block), rdx = nblocks
  */
-FUNC_START(ai_q8_0_to_q4_0_blocks)
+FUNC_START(ai_q8_0_to_q4_0_blocks_avx2)
     testq   %rdx, %rdx
     jz      .Lx_q84_done
     vmovss  .Lx_inv7_5(%rip), %xmm14
@@ -377,4 +377,82 @@ FUNC_START(ai_q8_0_to_q4_0_blocks)
 .Lx_q84_done:
     vzeroupper
     ret
-FUNC_END(ai_q8_0_to_q4_0_blocks)
+FUNC_END(ai_q8_0_to_q4_0_blocks_avx2)
+
+FUNC_START(ai_quantize_q8_0_avx2)
+    shrq    $5, %rdx
+    testq   %rdx, %rdx
+    jz      .Lx_qq8_done
+    vmovdqa .Lx_abs_mask(%rip), %ymm14
+    vmovdqa .Lx_clamp_lo_q8(%rip), %xmm13
+    vmovss  .Lx_inv127(%rip), %xmm12
+    vmovss  .Lx_one(%rip), %xmm11
+    vxorps  %xmm10, %xmm10, %xmm10
+
+.Lx_qq8_loop:
+    vmovups (%rdi), %ymm0
+    vmovups 32(%rdi), %ymm1
+    vmovups 64(%rdi), %ymm2
+    vmovups 96(%rdi), %ymm3
+    addq    $128, %rdi
+
+    vandps  %ymm14, %ymm0, %ymm4
+    vandps  %ymm14, %ymm1, %ymm5
+    vmaxps  %ymm5, %ymm4, %ymm4
+    vandps  %ymm14, %ymm2, %ymm5
+    vmaxps  %ymm5, %ymm4, %ymm4
+    vandps  %ymm14, %ymm3, %ymm5
+    vmaxps  %ymm5, %ymm4, %ymm4
+    vextractf128 $1, %ymm4, %xmm5
+    vmaxps  %xmm5, %xmm4, %xmm4
+    vpermilps $0x4e, %xmm4, %xmm5
+    vmaxps  %xmm5, %xmm4, %xmm4
+    vpermilps $0xb1, %xmm4, %xmm5
+    vmaxps  %xmm5, %xmm4, %xmm4
+
+    vmulss  %xmm12, %xmm4, %xmm5
+    vcvtps2ph $0, %xmm5, %xmm6
+    vmovd   %xmm6, %eax
+    movw    %ax, (%rsi)
+
+    vucomiss %xmm10, %xmm5
+    jbe     .Lx_qq8_zero
+    vdivss  %xmm5, %xmm11, %xmm5
+    jmp     .Lx_qq8_scale
+.Lx_qq8_zero:
+    vxorps  %xmm5, %xmm5, %xmm5
+.Lx_qq8_scale:
+    vbroadcastss %xmm5, %ymm5
+
+    vmulps  %ymm5, %ymm0, %ymm0
+    vmulps  %ymm5, %ymm1, %ymm1
+    vcvtps2dq %ymm0, %ymm0
+    vcvtps2dq %ymm1, %ymm1
+    vextracti128 $1, %ymm0, %xmm6
+    vpackssdw %xmm6, %xmm0, %xmm0
+    vextracti128 $1, %ymm1, %xmm6
+    vpackssdw %xmm6, %xmm1, %xmm1
+    vpacksswb %xmm1, %xmm0, %xmm8
+    vpmaxsb %xmm13, %xmm8, %xmm8
+    vmovdqu %xmm8, 2(%rsi)
+
+    vmulps  %ymm5, %ymm2, %ymm2
+    vmulps  %ymm5, %ymm3, %ymm3
+    vcvtps2dq %ymm2, %ymm2
+    vcvtps2dq %ymm3, %ymm3
+    vextracti128 $1, %ymm2, %xmm6
+    vpackssdw %xmm6, %xmm2, %xmm2
+    vextracti128 $1, %ymm3, %xmm6
+    vpackssdw %xmm6, %xmm3, %xmm3
+    vpacksswb %xmm3, %xmm2, %xmm9
+    vpmaxsb %xmm13, %xmm9, %xmm9
+    vmovdqu %xmm9, 18(%rsi)
+
+    addq    $34, %rsi
+    decq    %rdx
+    jnz     .Lx_qq8_loop
+
+.Lx_qq8_done:
+    vzeroupper
+    ret
+FUNC_END(ai_quantize_q8_0_avx2)

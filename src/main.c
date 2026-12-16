@@ -275,9 +275,11 @@ int main(int argc, char **argv)
         run_result_t runs[4] = {0};
         int n_runs = 0;
 
+        char mt_label[32];
+        snprintf(mt_label, sizeof(mt_label), "Raw Asm %dT", threads);
         runs[n_runs++] = (run_result_t){ .label = "C -O3 (1T)",  .backend = AI_BACKEND_CVEC, .threads = 1 };
         runs[n_runs++] = (run_result_t){ .label = "Raw Asm 1T",  .backend = AI_BACKEND_ASM,  .threads = 1 };
-        runs[n_runs++] = (run_result_t){ .label = "Raw Asm 4T",  .backend = AI_BACKEND_ASM,  .threads = threads };
+        runs[n_runs++] = (run_result_t){ .label = mt_label,      .backend = AI_BACKEND_ASM,  .threads = threads };
 #ifdef AI_HAS_METAL
         runs[n_runs++] = (run_result_t){ .label = "Metal GPU",   .backend = AI_BACKEND_METAL, .threads = 1 };
 #endif

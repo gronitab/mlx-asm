@@ -9,7 +9,7 @@
  * (16 floats = 64B cache line per iter, 4 independent FMA accumulators) avoids 4 KB
  * multi-stream stride aliasing and lets the M4 prefetcher saturate DRAM bandwidth.
  */
-FUNC_START(ai_matvec_f32)
+FUNC_START(ai_matvec_f32_neon)
     cbz     x3, .Lmv_done
 
 .Lmv_row_loop:
@@ -71,4 +71,4 @@ FUNC_START(ai_matvec_f32)
 
 .Lmv_done:
     ret
-FUNC_END(ai_matvec_f32)
+FUNC_END(ai_matvec_f32_neon)

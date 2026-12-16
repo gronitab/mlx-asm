@@ -18,18 +18,47 @@ static const gguf_tensor_t *must_find(const gguf_file_t *g, const char *name, ui
     return t;
 }
 
-static size_t q8_bytes_of(const gguf_tensor_t *t)
+static int is_supported_weight_type(uint32_t t)
+{
+    return t == GGUF_TYPE_Q8_0 || t == GGUF_TYPE_Q4_0 ||
+           t == GGUF_TYPE_F16  || t == GGUF_TYPE_BF16 || t == GGUF_TYPE_F32;
+}
+
+static const gguf_tensor_t *must_find_weight(const gguf_file_t *g, const char *name)
+{
+    const gguf_tensor_t *t = gguf_find_tensor(g, name);
+    if (!t) {
+        fprintf(stderr, "model: missing tensor %s\n", name);
+        return NULL;
+    }
+    if (!is_supported_weight_type(t->ggml_type)) {
+        fprintf(stderr, "model: tensor %s has unsupported type %u\n", name, t->ggml_type);
+        return NULL;
+    }
+    return t;
+}
+
+static size_t weight_bytes_of(const gguf_tensor_t *t)
 {
     uint64_t ne = 1;
     for (uint32_t d = 0; d < t->ndims; d++) ne *= t->dims[d];
-    return (size_t)(ne / AI_QK8_0) * sizeof(ai_block_q8_0);
+    switch (t->ggml_type) {
+        case GGUF_TYPE_Q8_0: return (size_t)(ne / AI_QK8_0) * sizeof(ai_block_q8_0);
+        case GGUF_TYPE_Q4_0: return (size_t)(ne / AI_QK4_0) * sizeof(ai_block_q4_0);
+        case GGUF_TYPE_F16:
+        case GGUF_TYPE_BF16: return (size_t)ne * 2;
+        case GGUF_TYPE_F32:  return (size_t)ne * 4;
+        default:             return 0;
+    }
 }
 
-static const ai_block_q8_0 *bind_q8(const gguf_file_t *g, const gguf_tensor_t *t, size_t *out_off, size_t *acc_bytes)
+static ai_weight_t bind_weight(const gguf_file_t *g, const gguf_tensor_t *t, size_t *out_off, size_t *acc_bytes, int *all_q8)
 {
     *out_off = g->data_offset + (size_t)t->offset;
-    if (acc_bytes) *acc_bytes += q8_bytes_of(t);
-    return (const ai_block_q8_0 *)gguf_tensor_data(g, t);
+    if (acc_bytes) *acc_bytes += weight_bytes_of(t);
+    if (all_q8 && t->ggml_type != GGUF_TYPE_Q8_0) *all_q8 = 0;
+    ai_weight_t w = { gguf_tensor_data(g, t), t->ggml_type };
+    return w;
 }
 
 static const float *bind_f32(const gguf_file_t *g, const gguf_tensor_t *t, size_t *out_off)
@@ -55,16 +84,19 @@ int ai_model_init(ai_model_t *m, const gguf_file_t *g, uint32_t max_seq)
     m->rope_theta = g->rope_theta;
     m->rms_eps = g->rms_eps;
 
-    /* Zero-copy bind directly into mmap'd GGUF */
-    const gguf_tensor_t *t_embd = must_find(g, "token_embd.weight", GGUF_TYPE_Q8_0);
+    m->all_q8_0 = 1;
+    const gguf_tensor_t *t_embd = must_find_weight(g, "token_embd.weight");
     const gguf_tensor_t *t_out_norm = must_find(g, "output_norm.weight", GGUF_TYPE_F32);
     const gguf_tensor_t *t_lm = gguf_find_tensor(g, "output.weight");
     if (!t_embd || !t_out_norm) return -1;
 
-    m->tok_embd = bind_q8(g, t_embd, &m->off_tok_embd, &m->total_q8_bytes);
-    if (t_lm && t_lm->ggml_type == GGUF_TYPE_Q8_0) {
-        m->lm_head = bind_q8(g, t_lm, &m->off_lm_head, &m->total_q8_bytes);
+    m->tok_embd_g = bind_weight(g, t_embd, &m->off_tok_embd, &m->total_q8_bytes, &m->all_q8_0);
+    m->tok_embd = (const ai_block_q8_0 *)m->tok_embd_g.data;
+    if (t_lm && is_supported_weight_type(t_lm->ggml_type)) {
+        m->lm_head_g = bind_weight(g, t_lm, &m->off_lm_head, &m->total_q8_bytes, &m->all_q8_0);
+        m->lm_head = (const ai_block_q8_0 *)m->lm_head_g.data;
     } else {
+        m->lm_head_g = m->tok_embd_g;
         m->lm_head = m->tok_embd;
         m->off_lm_head = m->off_tok_embd;
     }
@@ -92,32 +124,39 @@ int ai_model_init(ai_model_t *m, const gguf_file_t *g, uint32_t max_seq)
         if ((t = gguf_find_tensor(g, name)) != NULL) L->attn_k_norm = bind_f32(g, t, &L->off_k_norm);
 
         snprintf(name, sizeof(name), "blk.%u.attn_q.weight", l);
-        if (!(t = must_find(g, name, GGUF_TYPE_Q8_0))) goto fail;
-        L->wq = bind_q8(g, t, &L->off_wq, &m->total_q8_bytes);
+        if (!(t = must_find_weight(g, name))) goto fail;
+        L->wq_g = bind_weight(g, t, &L->off_wq, &m->total_q8_bytes, &m->all_q8_0);
+        L->wq = (const ai_block_q8_0 *)L->wq_g.data;
 
         snprintf(name, sizeof(name), "blk.%u.attn_k.weight", l);
-        if (!(t = must_find(g, name, GGUF_TYPE_Q8_0))) goto fail;
-        L->wk = bind_q8(g, t, &L->off_wk, &m->total_q8_bytes);
+        if (!(t = must_find_weight(g, name))) goto fail;
+        L->wk_g = bind_weight(g, t, &L->off_wk, &m->total_q8_bytes, &m->all_q8_0);
+        L->wk = (const ai_block_q8_0 *)L->wk_g.data;
 
         snprintf(name, sizeof(name), "blk.%u.attn_v.weight", l);
-        if (!(t = must_find(g, name, GGUF_TYPE_Q8_0))) goto fail;
-        L->wv = bind_q8(g, t, &L->off_wv, &m->total_q8_bytes);
+        if (!(t = must_find_weight(g, name))) goto fail;
+        L->wv_g = bind_weight(g, t, &L->off_wv, &m->total_q8_bytes, &m->all_q8_0);
+        L->wv = (const ai_block_q8_0 *)L->wv_g.data;
 
         snprintf(name, sizeof(name), "blk.%u.attn_output.weight", l);
-        if (!(t = must_find(g, name, GGUF_TYPE_Q8_0))) goto fail;
-        L->wo = bind_q8(g, t, &L->off_wo, &m->total_q8_bytes);
+        if (!(t = must_find_weight(g, name))) goto fail;
+        L->wo_g = bind_weight(g, t, &L->off_wo, &m->total_q8_bytes, &m->all_q8_0);
+        L->wo = (const ai_block_q8_0 *)L->wo_g.data;
 
         snprintf(name, sizeof(name), "blk.%u.ffn_gate.weight", l);
-        if (!(t = must_find(g, name, GGUF_TYPE_Q8_0))) goto fail;
-        L->wgate = bind_q8(g, t, &L->off_wgate, &m->total_q8_bytes);
+        if (!(t = must_find_weight(g, name))) goto fail;
+        L->wgate_g = bind_weight(g, t, &L->off_wgate, &m->total_q8_bytes, &m->all_q8_0);
+        L->wgate = (const ai_block_q8_0 *)L->wgate_g.data;
 
         snprintf(name, sizeof(name), "blk.%u.ffn_up.weight", l);
-        if (!(t = must_find(g, name, GGUF_TYPE_Q8_0))) goto fail;
-        L->wup = bind_q8(g, t, &L->off_wup, &m->total_q8_bytes);
+        if (!(t = must_find_weight(g, name))) goto fail;
+        L->wup_g = bind_weight(g, t, &L->off_wup, &m->total_q8_bytes, &m->all_q8_0);
+        L->wup = (const ai_block_q8_0 *)L->wup_g.data;
 
         snprintf(name, sizeof(name), "blk.%u.ffn_down.weight", l);
-        if (!(t = must_find(g, name, GGUF_TYPE_Q8_0))) goto fail;
-        L->wdown = bind_q8(g, t, &L->off_wdown, &m->total_q8_bytes);
+        if (!(t = must_find_weight(g, name))) goto fail;
+        L->wdown_g = bind_weight(g, t, &L->off_wdown, &m->total_q8_bytes, &m->all_q8_0);
+        L->wdown = (const ai_block_q8_0 *)L->wdown_g.data;
     }
 
     uint32_t max_q8_dim = m->n_ff;
@@ -178,13 +217,60 @@ void ai_model_reset_kv(ai_model_t *m)
     memset(m->v_cache, 0, kv_bytes);
 }
 
-static void dequant_row_q8_0(float *out, const ai_block_q8_0 *row, size_t nblocks)
+static void dequant_embed_row(float *out, ai_weight_t w, int32_t token_id, size_t cols)
 {
-    for (size_t b = 0; b < nblocks; b++) {
-        float d = ai_fp16_to_f32(row[b].d);
-        for (int i = 0; i < AI_QK8_0; i++) {
-            out[b * AI_QK8_0 + (size_t)i] = (float)row[b].qs[i] * d;
+    size_t nb = cols / AI_QK8_0;
+    if (w.type == GGUF_TYPE_Q8_0) {
+        const ai_block_q8_0 *row = (const ai_block_q8_0 *)w.data + (size_t)token_id * nb;
+        for (size_t b = 0; b < nb; b++) {
+            float d = ai_fp16_to_f32(row[b].d);
+            for (int i = 0; i < AI_QK8_0; i++) out[b * AI_QK8_0 + (size_t)i] = (float)row[b].qs[i] * d;
         }
+    } else if (w.type == GGUF_TYPE_Q4_0) {
+        const ai_block_q4_0 *row = (const ai_block_q4_0 *)w.data + (size_t)token_id * nb;
+        for (size_t b = 0; b < nb; b++) {
+            float d = ai_fp16_to_f32(row[b].d);
+            for (int j = 0; j < 16; j++) {
+                uint8_t byte = row[b].qs[j];
+                out[b * 32 + (size_t)j]      = (float)((int)(byte & 0x0fu) - 8) * d;
+                out[b * 32 + (size_t)j + 16] = (float)((int)(byte >> 4) - 8) * d;
+            }
+        }
+    } else if (w.type == GGUF_TYPE_F16) {
+        const uint16_t *row = (const uint16_t *)w.data + (size_t)token_id * cols;
+        for (size_t i = 0; i < cols; i++) out[i] = ai_fp16_to_f32(row[i]);
+    } else if (w.type == GGUF_TYPE_BF16) {
+        const uint16_t *row = (const uint16_t *)w.data + (size_t)token_id * cols;
+        for (size_t i = 0; i < cols; i++) {
+            uint32_t u = ((uint32_t)row[i]) << 16;
+            memcpy(&out[i], &u, 4);
+        }
+    } else {
+        memcpy(out, (const float *)w.data + (size_t)token_id * cols, cols * sizeof(float));
+    }
+}
+
+static void run_matvec_q8(float *y, const ai_block_q8_0 *W, const ai_block_q8_0 *x,
+                          size_t rows, size_t nblocks, ai_backend_t backend, int nthreads);
+
+static void run_matvec_weight(float *y, ai_weight_t w, const float *xf, const ai_block_q8_0 *xq,
+                              size_t rows, size_t cols, ai_backend_t backend, int nthreads)
+{
+    size_t nb = cols / AI_QK8_0;
+    if (w.type == GGUF_TYPE_Q8_0) {
+        run_matvec_q8(y, (const ai_block_q8_0 *)w.data, xq, rows, nb, backend, nthreads);
+    } else if (w.type == GGUF_TYPE_Q4_0) {
+        if (backend == AI_BACKEND_REF) c_matvec_q4_0(y, (const ai_block_q4_0 *)w.data, xq, rows, nb);
+        else if (nthreads > 1) ai_matvec_q4_0_mt(y, (const ai_block_q4_0 *)w.data, xq, rows, nb, nthreads);
+        else ai_matvec_q4_0(y, (const ai_block_q4_0 *)w.data, xq, rows, nb);
+    } else if (w.type == GGUF_TYPE_F16) {
+        ai_matvec_f16(y, (const uint16_t *)w.data, xf, rows, cols);
+    } else if (w.type == GGUF_TYPE_BF16) {
+        ai_matvec_bf16(y, (const uint16_t *)w.data, xf, rows, cols);
+    } else {
+        if (backend == AI_BACKEND_REF) c_matvec_f32(y, (const float *)w.data, xf, rows, cols);
+        else if (backend == AI_BACKEND_CVEC) cvec_matvec_f32(y, (const float *)w.data, xf, rows, cols);
+        else ai_matvec_f32_mt(y, (const float *)w.data, xf, rows, cols, nthreads);
     }
 }
 
@@ -297,7 +383,7 @@ const float *ai_model_forward(ai_model_t *m, int32_t token_id, uint32_t pos,
     size_t nb_q    = m->q_dim / AI_QK8_0;
     size_t nb_ff   = m->n_ff / AI_QK8_0;
 
-    dequant_row_q8_0(m->x, m->tok_embd + (size_t)token_id * nb_embd, nb_embd);
+    dequant_embed_row(m->x, m->tok_embd_g, token_id, m->n_embd);
 
     uint32_t kv_mul = m->n_heads / m->n_kv_heads;
     float attn_scale = 1.0f / sqrtf((float)m->head_dim);
@@ -310,15 +396,20 @@ const float *ai_model_forward(ai_model_t *m, int32_t token_id, uint32_t pos,
         float *vc_pos = m->v_cache + layer_off + (size_t)pos * m->kv_dim;
 
         run_rmsnorm(m->xn, m->x, L->attn_norm, m->n_embd, m->rms_eps, backend);
-        ai_quantize_q8_0(m->xn, m->xq8, m->n_embd);
-
-        /* Fused Q + K + V (writes V directly into v_cache, 1 thread barrier!) */
-        ai_q8_proj_t qkv[3] = {
-            { m->q,   L->wq, m->q_dim  },
-            { kc_pos, L->wk, m->kv_dim },
-            { vc_pos, L->wv, m->kv_dim },
-        };
-        run_matvec_q8_multi(qkv, 3, m->xq8, nb_embd, backend, nthreads);
+        if (m->all_q8_0) {
+            ai_quantize_q8_0(m->xn, m->xq8, m->n_embd);
+            ai_q8_proj_t qkv[3] = {
+                { m->q,   L->wq, m->q_dim  },
+                { kc_pos, L->wk, m->kv_dim },
+                { vc_pos, L->wv, m->kv_dim },
+            };
+            run_matvec_q8_multi(qkv, 3, m->xq8, nb_embd, backend, nthreads);
+        } else {
+            ai_quantize_q8_0(m->xn, m->xq8, m->n_embd);
+            run_matvec_weight(m->q,   L->wq_g, m->xn, m->xq8, m->q_dim,  m->n_embd, backend, nthreads);
+            run_matvec_weight(kc_pos, L->wk_g, m->xn, m->xq8, m->kv_dim, m->n_embd, backend, nthreads);
+            run_matvec_weight(vc_pos, L->wv_g, m->xn, m->xq8, m->kv_dim, m->n_embd, backend, nthreads);
+        }
 
         if (L->attn_q_norm) {
             for (uint32_t h = 0; h < m->n_heads; h++) {
@@ -357,30 +448,35 @@ const float *ai_model_forward(ai_model_t *m, int32_t token_id, uint32_t pos,
         }
 
         ai_quantize_q8_0(m->attn_out, m->xq8, m->q_dim);
-        run_matvec_q8(m->tmp, L->wo, m->xq8, m->n_embd, nb_q, backend, nthreads);
+        run_matvec_weight(m->tmp, L->wo_g, m->attn_out, m->xq8, m->n_embd, m->q_dim, backend, nthreads);
         if (backend == AI_BACKEND_ASM) ai_add_f32(m->x, m->tmp, m->n_embd);
         else for (uint32_t i = 0; i < m->n_embd; i++) m->x[i] += m->tmp[i];
 
         run_rmsnorm(m->xn, m->x, L->ffn_norm, m->n_embd, m->rms_eps, backend);
         ai_quantize_q8_0(m->xn, m->xq8, m->n_embd);
 
-        /* Fused gate + up (1 thread barrier!) */
-        ai_q8_proj_t gu[2] = {
-            { m->gate, L->wgate, m->n_ff },
-            { m->up,   L->wup,   m->n_ff },
-        };
-        run_matvec_q8_multi(gu, 2, m->xq8, nb_embd, backend, nthreads);
+        if (m->all_q8_0) {
+            ai_q8_proj_t gu[2] = {
+                { m->gate, L->wgate, m->n_ff },
+                { m->up,   L->wup,   m->n_ff },
+            };
+            run_matvec_q8_multi(gu, 2, m->xq8, nb_embd, backend, nthreads);
+        } else {
+            run_matvec_weight(m->gate, L->wgate_g, m->xn, m->xq8, m->n_ff, m->n_embd, backend, nthreads);
+            run_matvec_weight(m->up,   L->wup_g,   m->xn, m->xq8, m->n_ff, m->n_embd, backend, nthreads);
+        }
         silu_mul_f32(m->gate, m->up, m->n_ff);
 
         ai_quantize_q8_0(m->gate, m->xq8, m->n_ff);
-        run_matvec_q8(m->tmp, L->wdown, m->xq8, m->n_embd, nb_ff, backend, nthreads);
+        run_matvec_weight(m->tmp, L->wdown_g, m->gate, m->xq8, m->n_embd, m->n_ff, backend, nthreads);
         if (backend == AI_BACKEND_ASM) ai_add_f32(m->x, m->tmp, m->n_embd);
         else for (uint32_t i = 0; i < m->n_embd; i++) m->x[i] += m->tmp[i];
     }
 
     run_rmsnorm(m->xn, m->x, m->output_norm, m->n_embd, m->rms_eps, backend);
     ai_quantize_q8_0(m->xn, m->xq8, m->n_embd);
-    run_matvec_q8(m->logits, m->lm_head, m->xq8, m->vocab_size, nb_embd, backend, nthreads);
+    run_matvec_weight(m->logits, m->lm_head_g, m->xn, m->xq8, m->vocab_size, m->n_embd, backend, nthreads);
+    (void)nb_q; (void)nb_ff;
     return m->logits;
 }
 
@@ -392,7 +488,7 @@ static void forward_no_logits(ai_model_t *m, int32_t token_id, uint32_t pos,
     size_t nb_q    = m->q_dim / AI_QK8_0;
     size_t nb_ff   = m->n_ff / AI_QK8_0;
 
-    dequant_row_q8_0(m->x, m->tok_embd + (size_t)token_id * nb_embd, nb_embd);
+    dequant_embed_row(m->x, m->tok_embd_g, token_id, m->n_embd);
 
     uint32_t kv_mul = m->n_heads / m->n_kv_heads;
     float attn_scale = 1.0f / sqrtf((float)m->head_dim);
@@ -407,12 +503,18 @@ static void forward_no_logits(ai_model_t *m, int32_t token_id, uint32_t pos,
         run_rmsnorm(m->xn, m->x, L->attn_norm, m->n_embd, m->rms_eps, backend);
         ai_quantize_q8_0(m->xn, m->xq8, m->n_embd);
 
-        ai_q8_proj_t qkv[3] = {
-            { m->q,   L->wq, m->q_dim  },
-            { kc_pos, L->wk, m->kv_dim },
-            { vc_pos, L->wv, m->kv_dim },
-        };
-        run_matvec_q8_multi(qkv, 3, m->xq8, nb_embd, backend, nthreads);
+        if (m->all_q8_0) {
+            ai_q8_proj_t qkv[3] = {
+                { m->q,   L->wq, m->q_dim  },
+                { kc_pos, L->wk, m->kv_dim },
+                { vc_pos, L->wv, m->kv_dim },
+            };
+            run_matvec_q8_multi(qkv, 3, m->xq8, nb_embd, backend, nthreads);
+        } else {
+            run_matvec_weight(m->q,   L->wq_g, m->xn, m->xq8, m->q_dim,  m->n_embd, backend, nthreads);
+            run_matvec_weight(kc_pos, L->wk_g, m->xn, m->xq8, m->kv_dim, m->n_embd, backend, nthreads);
+            run_matvec_weight(vc_pos, L->wv_g, m->xn, m->xq8, m->kv_dim, m->n_embd, backend, nthreads);
+        }
 
         if (L->attn_q_norm) {
             for (uint32_t h = 0; h < m->n_heads; h++) {
@@ -448,21 +550,27 @@ static void forward_no_logits(ai_model_t *m, int32_t token_id, uint32_t pos,
         }
 
         ai_quantize_q8_0(m->attn_out, m->xq8, m->q_dim);
-        run_matvec_q8(m->tmp, L->wo, m->xq8, m->n_embd, nb_q, backend, nthreads);
+        run_matvec_weight(m->tmp, L->wo_g, m->attn_out, m->xq8, m->n_embd, m->q_dim, backend, nthreads);
         for (uint32_t i = 0; i < m->n_embd; i++) m->x[i] += m->tmp[i];
 
         run_rmsnorm(m->xn, m->x, L->ffn_norm, m->n_embd, m->rms_eps, backend);
         ai_quantize_q8_0(m->xn, m->xq8, m->n_embd);
 
-        ai_q8_proj_t gu[2] = {
-            { m->gate, L->wgate, m->n_ff },
-            { m->up,   L->wup,   m->n_ff },
-        };
-        run_matvec_q8_multi(gu, 2, m->xq8, nb_embd, backend, nthreads);
+        if (m->all_q8_0) {
+            ai_q8_proj_t gu[2] = {
+                { m->gate, L->wgate, m->n_ff },
+                { m->up,   L->wup,   m->n_ff },
+            };
+            run_matvec_q8_multi(gu, 2, m->xq8, nb_embd, backend, nthreads);
+        } else {
+            run_matvec_weight(m->gate, L->wgate_g, m->xn, m->xq8, m->n_ff, m->n_embd, backend, nthreads);
+            run_matvec_weight(m->up,   L->wup_g,   m->xn, m->xq8, m->n_ff, m->n_embd, backend, nthreads);
+        }
         silu_mul_f32(m->gate, m->up, m->n_ff);
 
         ai_quantize_q8_0(m->gate, m->xq8, m->n_ff);
-        run_matvec_q8(m->tmp, L->wdown, m->xq8, m->n_embd, nb_ff, backend, nthreads);
+        run_matvec_weight(m->tmp, L->wdown_g, m->gate, m->xq8, m->n_embd, m->n_ff, backend, nthreads);
+        (void)nb_q; (void)nb_ff;
         for (uint32_t i = 0; i < m->n_embd; i++) m->x[i] += m->tmp[i];
     }
 }
@@ -490,8 +598,7 @@ static void prefill_b4_asm(ai_model_t *m, const int32_t *tokens, uint32_t pos0,
     ai_block_q8_0 *bxq = malloc(4 * (size_t)(max_q8 / AI_QK8_0) * sizeof(ai_block_q8_0));
 
     for (int t = 0; t < 4; t++) {
-        dequant_row_q8_0(bx + (size_t)t * m->n_embd,
-                         m->tok_embd + (size_t)tokens[t] * nb_embd, nb_embd);
+        dequant_embed_row(bx + (size_t)t * m->n_embd, m->tok_embd_g, tokens[t], m->n_embd);
     }
 
     for (uint32_t l = 0; l < m->n_layers; l++) {
@@ -590,7 +697,7 @@ const float *ai_model_prefill(ai_model_t *m, const int32_t *tokens, size_t n_tok
     }
 #endif
     size_t i = 0;
-    if (backend == AI_BACKEND_ASM) {
+    if (backend == AI_BACKEND_ASM && m->all_q8_0) {
         while (i + 4 <= n_tokens) {
             int is_last = (i + 4 == n_tokens);
             prefill_b4_asm(m, tokens + i, pos0 + (uint32_t)i, is_last, nthreads);

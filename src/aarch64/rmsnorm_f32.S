@@ -6,7 +6,7 @@
  *
  * Two-pass ARM64 NEON RMSNorm (16 floats/iter).
  */
-FUNC_START(ai_rmsnorm_f32)
+FUNC_START(ai_rmsnorm_f32_neon)
     cbz     x3, .Lrms_done
 
     mov     x4, x1                      /* x ptr for pass 1 */
@@ -117,4 +117,4 @@ FUNC_START(ai_rmsnorm_f32)
 
 .Lrms_done:
     ret
-FUNC_END(ai_rmsnorm_f32)
+FUNC_END(ai_rmsnorm_f32_neon)

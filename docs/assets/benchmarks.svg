@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 410" width="960" height="410" role="img" aria-label="mlx-asm Hillclimb Benchmark Results">
+  <defs>
+    <linearGradient id="bg2" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0b0f19"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+    <linearGradient id="barOld" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#334155"/>
+      <stop offset="100%" stop-color="#475569"/>
+    </linearGradient>
+    <linearGradient id="barNew" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#06b6d4"/>
+      <stop offset="100%" stop-color="#3b82f6"/>
+    </linearGradient>
+    <linearGradient id="barMetal" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#10b981"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="960" height="410" rx="16" fill="url(#bg2)" stroke="#1f2937" stroke-width="1.5"/>
+
+  <text x="32" y="36" fill="#f8fafc" font-family="ui-sans-serif,system-ui,sans-serif" font-size="18" font-weight="700">Verified Throughput Gains — Baseline vs Optimized (tok/s)</text>
+  <rect x="650" y="21" width="12" height="12" rx="3" fill="url(#barOld)"/>
+  <text x="668" y="31" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="11">Baseline</text>
+  <rect x="742" y="21" width="12" height="12" rx="3" fill="url(#barNew)"/>
+  <text x="760" y="31" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="11">CPU Asm (New)</text>
+  <rect x="868" y="21" width="12" height="12" rx="3" fill="url(#barMetal)"/>
+  <text x="886" y="31" fill="#6ee7b7" font-family="ui-monospace,monospace" font-size="11">Metal 3</text>
+
+  <rect x="32" y="54" width="440" height="328" rx="12" fill="#121a2b" stroke="#22304a"/>
+  <text x="48" y="78" fill="#38bdf8" font-family="ui-sans-serif,sans-serif" font-size="13.5" font-weight="700">Linux x86-64 · Intel Core i5-10210U (4c/8t AVX2)</text>
+  <text x="48" y="95" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="10.5">0.8B 28-Layer Transformer Linear Benchmarks (median of 5 runs)</text>
+
+  <text x="48" y="124" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="11">Q8_0 Decode (1T)</text>
+  <rect x="48" y="131" width="85" height="14" rx="4" fill="url(#barOld)"/>
+  <text x="140" y="142" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="10.5">14.2 tok/s</text>
+  <rect x="48" y="149" width="128" height="16" rx="4" fill="url(#barNew)"/>
+  <text x="183" y="161" fill="#f8fafc" font-family="ui-monospace,monospace" font-size="11" font-weight="700">21.4 tok/s (+50.7%)</text>
+
+  <text x="48" y="191" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="11">Q8_0 Decode (4T)</text>
+  <rect x="48" y="198" width="210" height="14" rx="4" fill="url(#barOld)"/>
+  <text x="265" y="209" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="10.5">36.7 tok/s</text>
+  <rect x="48" y="216" width="348" height="16" rx="4" fill="url(#barNew)"/>
+  <text x="403" y="228" fill="#f8fafc" font-family="ui-monospace,monospace" font-size="11" font-weight="700">61.4 (+67%)</text>
+
+  <text x="48" y="258" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="11">Q4_0 Decode (4T · New Native AVX2)</text>
+  <rect x="48" y="266" width="354" height="16" rx="4" fill="url(#barNew)"/>
+  <text x="409" y="278" fill="#f8fafc" font-family="ui-monospace,monospace" font-size="11" font-weight="700">62.5 tok/s</text>
+
+  <text x="48" y="308" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="11">4-Tok Prefill (3072×1024 1T) · Quantize Q8_0</text>
+  <rect x="48" y="315" width="142" height="14" rx="4" fill="url(#barOld)"/>
+  <text x="197" y="326" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="10.5">3,123 layer-tok/s</text>
+  <rect x="48" y="333" width="290" height="16" rx="4" fill="url(#barNew)"/>
+  <text x="345" y="345" fill="#f8fafc" font-family="ui-monospace,monospace" font-size="11" font-weight="700">6,367 (2.04×)</text>
+  <text x="48" y="368" fill="#34d399" font-family="ui-monospace,monospace" font-size="10.5">ai_quantize_q8_0: 12.37 µs → 1.08 µs (11.46× faster)</text>
+
+  <rect x="488" y="54" width="440" height="328" rx="12" fill="#121a2b" stroke="#22304a"/>
+  <text x="504" y="78" fill="#34d399" font-family="ui-sans-serif,sans-serif" font-size="13.5" font-weight="700">Apple M3 Ultra · 28c ARM64 (I8MM) + 60-Core Metal 3</text>
+  <text x="504" y="95" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="10.5">End-to-End Qwen3-0.6B-Q8_0 (633 MB zero-copy GGUF, 48 tok)</text>
+
+  <text x="504" y="124" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="11">CPU Prefill 1T (SDOT → I8MM smmla)</text>
+  <rect x="504" y="131" width="84" height="14" rx="4" fill="url(#barOld)"/>
+  <text x="595" y="142" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="10.5">92.9 tok/s</text>
+  <rect x="504" y="149" width="166" height="16" rx="4" fill="url(#barNew)"/>
+  <text x="677" y="161" fill="#f8fafc" font-family="ui-monospace,monospace" font-size="11" font-weight="700">185.1 tok/s (+99.2%)</text>
+
+  <text x="504" y="191" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="11">CPU Prefill 8T (SDOT → I8MM smmla)</text>
+  <rect x="504" y="198" width="178" height="14" rx="4" fill="url(#barOld)"/>
+  <text x="689" y="209" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="10.5">394.5 tok/s</text>
+  <rect x="504" y="216" width="270" height="16" rx="4" fill="url(#barNew)"/>
+  <text x="781" y="228" fill="#f8fafc" font-family="ui-monospace,monospace" font-size="11" font-weight="700">599.0 (+51.8%)</text>
+
+  <text x="504" y="258" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="11">CPU Decode 8T (4-Blk zip1-Tree SDOT)</text>
+  <rect x="504" y="265" width="222" height="14" rx="4" fill="url(#barOld)"/>
+  <text x="733" y="276" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="10.5">241.2 tok/s</text>
+  <rect x="504" y="283" width="232" height="16" rx="4" fill="url(#barNew)"/>
+  <text x="743" y="295" fill="#f8fafc" font-family="ui-monospace,monospace" font-size="11" font-weight="700">251.3 (+4.2%)</text>
+
+  <text x="504" y="325" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="11">Metal 3 GPU Decode (1r add + 2r QKV occupancy)</text>
+  <rect x="504" y="332" width="268" height="14" rx="4" fill="url(#barOld)"/>
+  <text x="779" y="343" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="10.5">291.6 tok/s</text>
+  <rect x="504" y="350" width="314" height="16" rx="4" fill="url(#barMetal)"/>
+  <text x="825" y="362" fill="#6ee7b7" font-family="ui-monospace,monospace" font-size="11" font-weight="700">341.4 (+17.1%)</text>
+</svg>

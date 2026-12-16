@@ -6,7 +6,10 @@
 #include "kernels.h"
 
 #define GGUF_TYPE_F32  0
+#define GGUF_TYPE_F16  1
+#define GGUF_TYPE_Q4_0 2
 #define GGUF_TYPE_Q8_0 8
+#define GGUF_TYPE_BF16 30
 
 typedef struct {
     char *name;

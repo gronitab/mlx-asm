@@ -10,8 +10,14 @@ endif
 CFLAGS ?= -O2 -std=c11 -Wall -Wextra -Wpedantic
 LDFLAGS ?= -lm -lpthread
 BUILD := build
+PORTABLE ?= 0
 
-ifeq ($(UNAME_M),x86_64)
+ifeq ($(PORTABLE),1)
+  ARCH_DIR :=
+  OPT_FLAGS := -O3 -std=c11 -ffast-math
+  ASM_FLAGS :=
+  CFLAGS += -DAI_PORTABLE=1
+else ifeq ($(UNAME_M),x86_64)
   ARCH_DIR := src/x86_64
   OPT_FLAGS := -O3 -std=c11 -mavx2 -mfma -mf16c -ffast-math
   ASM_FLAGS :=
@@ -24,7 +30,10 @@ else ifeq ($(UNAME_M),aarch64)
   OPT_FLAGS := -O3 -std=c11 -ffast-math -mcpu=native
   ASM_FLAGS := -march=armv8.2-a+dotprod+fp16
 else
-  $(error Unsupported architecture: $(UNAME_M))
+  ARCH_DIR :=
+  OPT_FLAGS := -O3 -std=c11 -ffast-math
+  ASM_FLAGS :=
+  CFLAGS += -DAI_PORTABLE=1
 endif
 
 METAL_OBJ :=
@@ -36,14 +45,19 @@ ifeq ($(UNAME_S),Darwin)
   METAL_MODEL_OBJ := $(BUILD)/metal_model.o $(BUILD)/qwen4_metal.o $(BUILD)/server.o
 endif
 
-ASM_SRC := $(wildcard $(ARCH_DIR)/*.S)
+ifneq ($(ARCH_DIR),)
+  ASM_SRC := $(wildcard $(ARCH_DIR)/*.S)
+  ASM_OBJ := $(patsubst $(ARCH_DIR)/%.S,$(BUILD)/asm_%.o,$(ASM_SRC))
+else
+  ASM_SRC :=
+  ASM_OBJ :=
+endif
 REF_OPT_SRC := $(wildcard src/ref/opt_*.c)
 REF_PLAIN_SRC := $(filter-out src/ref/opt_%,$(wildcard src/ref/*.c))
 
-ASM_OBJ := $(patsubst $(ARCH_DIR)/%.S,$(BUILD)/asm_%.o,$(ASM_SRC))
 REF_OPT_OBJ := $(patsubst src/ref/opt_%.c,$(BUILD)/ref_opt_%.o,$(REF_OPT_SRC))
 REF_PLAIN_OBJ := $(patsubst src/ref/%.c,$(BUILD)/ref_%.o,$(REF_PLAIN_SRC))
-KERNEL_OBJ := $(ASM_OBJ) $(REF_PLAIN_OBJ) $(REF_OPT_OBJ) $(METAL_OBJ)
+KERNEL_OBJ := $(ASM_OBJ) $(BUILD)/cpu_dispatch.o $(REF_PLAIN_OBJ) $(REF_OPT_OBJ) $(METAL_OBJ)
 MODEL_OBJ := $(BUILD)/gguf.o $(BUILD)/tokenizer.o $(BUILD)/model.o $(METAL_MODEL_OBJ)
 
 .PHONY: all test bench bench-0.8b clean
@@ -53,8 +67,13 @@ all: $(BUILD)/mlx-asm $(BUILD)/test_dot $(BUILD)/test_kernels $(BUILD)/bench_dot
 $(BUILD):
 	mkdir -p $(BUILD)
 
+ifneq ($(ARCH_DIR),)
 $(BUILD)/asm_%.o: $(ARCH_DIR)/%.S src/asm_macros.h | $(BUILD)
 	$(CC) $(ASM_FLAGS) -Isrc -c $< -o $@
+endif
+
+$(BUILD)/cpu_dispatch.o: src/cpu_dispatch.c src/kernels.h | $(BUILD)
+	$(CC) $(CFLAGS) -Isrc -c $< -o $@
 
 $(BUILD)/ref_opt_%.o: src/ref/opt_%.c src/kernels.h | $(BUILD)
 	$(CC) $(OPT_FLAGS) -Isrc -c $< -o $@

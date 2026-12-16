@@ -22,7 +22,7 @@
  * void ai_iq4nl_dequant_blocks(const void *src, float *dst, size_t nblocks)
  * x0 = src (18B/block: fp16 d + 16B qs), x1 = dst (float[nblocks*32]), x2 = nblocks
  */
-FUNC_START(ai_iq4nl_dequant_blocks)
+FUNC_START(ai_iq4nl_dequant_blocks_fp16)
     cbz     x2, .Liq4_done
     adr     x3, .Liq4nl_lut
     ldr     q16, [x3]                   /* v16.16b = KVALUES_IQ4NL[0..15] */
@@ -84,14 +84,14 @@ FUNC_START(ai_iq4nl_dequant_blocks)
 
 .Liq4_done:
     ret
-FUNC_END(ai_iq4nl_dequant_blocks)
+FUNC_END(ai_iq4nl_dequant_blocks_fp16)
 
 /*
  * void ai_q8_0_dequant_mul_f32(const void *src_q8, const float *gate, float *dst, size_t nblocks)
  * x0 = src_q8 (34B/block), x1 = gate, x2 = dst, x3 = nblocks
  * Fused: dst[i] = dequant(src_q8)[i] * gate[i]
  */
-FUNC_START(ai_q8_0_dequant_mul_f32)
+FUNC_START(ai_q8_0_dequant_mul_f32_fp16)
     cbz     x3, .Lq8m_done
 
 .Lq8m_loop:
@@ -157,14 +157,14 @@ FUNC_START(ai_q8_0_dequant_mul_f32)
 
 .Lq8m_done:
     ret
-FUNC_END(ai_q8_0_dequant_mul_f32)
+FUNC_END(ai_q8_0_dequant_mul_f32_fp16)
 
 /*
  * float ai_q8_0_dot_f32(const void *src_q8, const float *x, size_t nblocks)
  * x0 = src_q8 (34B/block), x1 = x, x2 = nblocks
  * Fused Q8_0 dequant + F32 dot directly in NEON registers (zero temp buffer!).
  */
-FUNC_START(ai_q8_0_dot_f32)
+FUNC_START(ai_q8_0_dot_f32_fp16)
     movi    v20.4s, #0
     movi    v21.4s, #0
     cbz     x2, .Lq8d_done
@@ -226,14 +226,14 @@ FUNC_START(ai_q8_0_dot_f32)
     faddp   v20.4s, v20.4s, v20.4s
     faddp   s0, v20.2s
     ret
-FUNC_END(ai_q8_0_dot_f32)
+FUNC_END(ai_q8_0_dot_f32_fp16)
 
 /*
  * void ai_bf16_to_q8_0_blocks(const uint16_t *src_bf16, void *dst_q8, size_t nblocks)
  * x0 = src_bf16 (64B/block), x1 = dst_q8 (34B/block), x2 = nblocks
  * Pure NEON BF16 -> Q8_0 block quantizer (32 elems/iter).
  */
-FUNC_START(ai_bf16_to_q8_0_blocks)
+FUNC_START(ai_bf16_to_q8_0_blocks_fp16)
     cbz     x2, .Lbf_done
     adr     x3, .Lconst_f32
     ldr     q20, [x3]                   /* s20=127, s20[1]=1/127, s20[2]=7.5, s20[3]=1/7.5 */
@@ -326,14 +326,14 @@ FUNC_START(ai_bf16_to_q8_0_blocks)
 
 .Lbf_done:
     ret
-FUNC_END(ai_bf16_to_q8_0_blocks)
+FUNC_END(ai_bf16_to_q8_0_blocks_fp16)
 
 /*
  * void ai_q8_0_to_q4_0_blocks(const void *src_q8, void *dst_q4, size_t nblocks)
  * x0 = src_q8 (34B/block), x1 = dst_q4 (18B/block), x2 = nblocks
  * Pure NEON Q8_0 -> Q4_0 block requantizer (32 elems -> 18B/iter).
  */
-FUNC_START(ai_q8_0_to_q4_0_blocks)
+FUNC_START(ai_q8_0_to_q4_0_blocks_fp16)
     cbz     x2, .Lq84_done
     adr     x3, .Lconst_f32
     ldr     q20, [x3]                   /* s20[3] = 1/7.5 */
@@ -437,4 +437,88 @@ FUNC_START(ai_q8_0_to_q4_0_blocks)
 
 .Lq84_done:
     ret
-FUNC_END(ai_q8_0_to_q4_0_blocks)
+FUNC_END(ai_q8_0_to_q4_0_blocks_fp16)
+
+FUNC_START(ai_quantize_q8_0_fp16)
+    lsr     x2, x2, #5
+    cbz     x2, .Lqq8_done
+    adr     x3, .Lconst_f32
+    ldr     q20, [x3]
+    dup     v21.4s, v20.s[1]
+    fmov    s22, #1.0
+    movi    v23.4s, #0
+    movi    v19.16b, #0x81
+
+.Lqq8_loop:
+    ldp     q24, q25, [x0], #32
+    ldp     q26, q27, [x0], #32
+    ldp     q28, q29, [x0], #32
+    ldp     q30, q31, [x0], #32
+
+    fabs    v4.4s, v24.4s
+    fabs    v5.4s, v25.4s
+    fabs    v6.4s, v26.4s
+    fabs    v7.4s, v27.4s
+    fmaxnm  v4.4s, v4.4s, v5.4s
+    fmaxnm  v6.4s, v6.4s, v7.4s
+    fabs    v5.4s, v28.4s
+    fabs    v7.4s, v29.4s
+    fmaxnm  v4.4s, v4.4s, v6.4s
+    fmaxnm  v5.4s, v5.4s, v7.4s
+    fabs    v6.4s, v30.4s
+    fabs    v7.4s, v31.4s
+    fmaxnm  v4.4s, v4.4s, v5.4s
+    fmaxnm  v6.4s, v6.4s, v7.4s
+    fmaxnm  v4.4s, v4.4s, v6.4s
+    fmaxnmv s4, v4.4s
+
+    fmul    s5, s4, s21
+    fcvt    h6, s5
+    str     h6, [x1]
+    fcmp    s5, #0.0
+    fdiv    s6, s22, s5
+    fcsel   s5, s6, s23, gt
+    dup     v5.4s, v5.s[0]
+
+    fmul    v24.4s, v24.4s, v5.4s
+    fmul    v25.4s, v25.4s, v5.4s
+    fmul    v26.4s, v26.4s, v5.4s
+    fmul    v27.4s, v27.4s, v5.4s
+    fcvtns  v24.4s, v24.4s
+    fcvtns  v25.4s, v25.4s
+    fcvtns  v26.4s, v26.4s
+    fcvtns  v27.4s, v27.4s
+    sqxtn   v4.4h, v24.4s
+    sqxtn2  v4.8h, v25.4s
+    sqxtn   v6.4h, v26.4s
+    sqxtn2  v6.8h, v27.4s
+    sqxtn   v0.8b, v4.8h
+    sqxtn2  v0.16b, v6.8h
+    smax    v0.16b, v0.16b, v19.16b
+
+    fmul    v28.4s, v28.4s, v5.4s
+    fmul    v29.4s, v29.4s, v5.4s
+    fmul    v30.4s, v30.4s, v5.4s
+    fmul    v31.4s, v31.4s, v5.4s
+    fcvtns  v28.4s, v28.4s
+    fcvtns  v29.4s, v29.4s
+    fcvtns  v30.4s, v30.4s
+    fcvtns  v31.4s, v31.4s
+    sqxtn   v4.4h, v28.4s
+    sqxtn2  v4.8h, v29.4s
+    sqxtn   v6.4h, v30.4s
+    sqxtn2  v6.8h, v31.4s
+    sqxtn   v1.8b, v4.8h
+    sqxtn2  v1.16b, v6.8h
+    smax    v1.16b, v1.16b, v19.16b
+
+    add     x3, x1, #2
+    stp     q0, q1, [x3]
+    add     x1, x1, #34
+
+    subs    x2, x2, #1
+    b.ne    .Lqq8_loop
+
+.Lqq8_done:
+    ret
+FUNC_END(ai_quantize_q8_0_fp16)

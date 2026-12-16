@@ -1,7 +1,7 @@
     .text
-    .globl ai_dot_f32
-    .type ai_dot_f32, @function
-ai_dot_f32:
+    .globl ai_dot_f32_avx2
+    .type ai_dot_f32_avx2, @function
+ai_dot_f32_avx2:
     vxorps %ymm0, %ymm0, %ymm0
     vxorps %ymm1, %ymm1, %ymm1
     vxorps %ymm2, %ymm2, %ymm2
@@ -53,5 +53,5 @@ ai_dot_f32:
 .Ldone:
     vzeroupper
     ret
-    .size ai_dot_f32, .-ai_dot_f32
+    .size ai_dot_f32_avx2, .-ai_dot_f32_avx2
     .section .note.GNU-stack, "", @progbits

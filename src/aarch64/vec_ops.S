@@ -7,7 +7,7 @@
  * ARM64 NEON 4-way unrolled AXPY: dst[i] += a * src[i] (16 floats/iter).
  * Used for attention weighted-V accumulation.
  */
-FUNC_START(ai_axpy_f32)
+FUNC_START(ai_axpy_f32_neon)
     dup     v0.4s, v0.s[0]
     cmp     x2, #16
     b.lo    .Laxpy_check4
@@ -53,7 +53,7 @@ FUNC_START(ai_axpy_f32)
 
 .Laxpy_done:
     ret
-FUNC_END(ai_axpy_f32)
+FUNC_END(ai_axpy_f32_neon)
 
 /*
  * void ai_add_f32(float *dst, const float *src, size_t n)
@@ -61,7 +61,7 @@ FUNC_END(ai_axpy_f32)
  *
  * ARM64 NEON 4-way unrolled residual add: dst[i] += src[i] (16 floats/iter).
  */
-FUNC_START(ai_add_f32)
+FUNC_START(ai_add_f32_neon)
     cmp     x2, #16
     b.lo    .Ladd_check4
 
@@ -106,7 +106,7 @@ FUNC_START(ai_add_f32)
 
 .Ladd_done:
     ret
-FUNC_END(ai_add_f32)
+FUNC_END(ai_add_f32_neon)
 
 /*
  * void ai_rope_apply_f32(float *head, const float *cos_tab, const float *sin_tab, size_t half)
@@ -116,7 +116,7 @@ FUNC_END(ai_add_f32)
  *   out0 = v0 * c - v1 * s
  *   out1 = v0 * s + v1 * c
  */
-FUNC_START(ai_rope_apply_f32)
+FUNC_START(ai_rope_apply_f32_neon)
     add     x4, x0, x3, lsl #2          /* x4 = head + half */
     cmp     x3, #8
     b.lo    .Lrope_check4
@@ -181,4 +181,4 @@ FUNC_START(ai_rope_apply_f32)
 
 .Lrope_done:
     ret
-FUNC_END(ai_rope_apply_f32)
+FUNC_END(ai_rope_apply_f32_neon)
