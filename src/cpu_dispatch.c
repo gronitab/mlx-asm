@@ -32,6 +32,8 @@ float ai_dot_f32_neon(const float *a, const float *b, size_t n);
 void  ai_matvec_f32_neon(float *y, const float *W, const float *x, size_t rows, size_t cols);
 void  ai_matvec_q8_0_dotprod(float *y, const ai_block_q8_0 *W, const ai_block_q8_0 *x, size_t rows, size_t nblocks);
 void  ai_matmul_q8_0_b4_dotprod(float *Y, const ai_block_q8_0 *W, const ai_block_q8_0 *X, size_t rows, size_t nblocks, size_t y_stride);
+void  ai_matmul_q8_0_b4_i8mm(float *Y, const ai_block_q8_0 *W, const ai_block_q8_0 *X, size_t rows, size_t nblocks, size_t y_stride);
+void  ai_quantize_q8_0_fp16(const float *src, ai_block_q8_0 *dst, size_t n);
 void  ai_rmsnorm_f32_neon(float *out, const float *x, const float *weight, size_t n, float eps);
 void  ai_axpy_f32_neon(float *dst, const float *src, float a, size_t n);
 void  ai_add_f32_neon(float *dst, const float *src, size_t n);
@@ -198,6 +200,7 @@ static void bind_neon(void)
 static void bind_dotprod(void)
 {
     bind_neon();
+    g_ops.quantize_q8_0  = ai_quantize_q8_0_fp16;
     g_ops.matvec_q8_0    = ai_matvec_q8_0_dotprod;
     g_ops.matmul_q8_0_b4 = ai_matmul_q8_0_b4_dotprod;
     g_ops.iq4nl_dequant  = ai_iq4nl_dequant_blocks_fp16;
@@ -206,6 +209,13 @@ static void bind_dotprod(void)
     g_ops.bf16_to_q8     = ai_bf16_to_q8_0_blocks_fp16;
     g_ops.q8_to_q4       = ai_q8_0_to_q4_0_blocks_fp16;
     g_isa_name           = "aarch64-dotprod-fp16";
+}
+
+static void bind_i8mm(void)
+{
+    bind_dotprod();
+    g_ops.matmul_q8_0_b4 = ai_matmul_q8_0_b4_i8mm;
+    g_isa_name           = "aarch64-i8mm-dotprod-fp16";
 }
 #else
 static uint32_t detect_caps(void)
@@ -226,7 +236,9 @@ static int apply_isa(const char *req)
         bind_scalar();
         return 0;
 #elif !defined(AI_PORTABLE) && defined(__aarch64__)
+        uint32_t i8mm_need = AI_CAP_NEON | AI_CAP_DOTPROD | AI_CAP_FP16 | AI_CAP_I8MM;
         uint32_t dp_need = AI_CAP_NEON | AI_CAP_DOTPROD | AI_CAP_FP16;
+        if ((g_caps & i8mm_need) == i8mm_need) { bind_i8mm(); return 0; }
         if ((g_caps & dp_need) == dp_need) { bind_dotprod(); return 0; }
         if (g_caps & AI_CAP_NEON) { bind_neon(); return 0; }
         bind_scalar();
@@ -263,6 +275,12 @@ static int apply_isa(const char *req)
         uint32_t need = AI_CAP_NEON | AI_CAP_DOTPROD | AI_CAP_FP16;
         if ((g_caps & need) != need) return -1;
         bind_dotprod();
+        return 0;
+    }
+    if (strcmp(req, "i8mm") == 0) {
+        uint32_t need = AI_CAP_NEON | AI_CAP_DOTPROD | AI_CAP_FP16 | AI_CAP_I8MM;
+        if ((g_caps & need) != need) return -1;
+        bind_i8mm();
         return 0;
     }
 #endif

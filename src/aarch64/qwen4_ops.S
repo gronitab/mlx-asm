@@ -438,3 +438,87 @@ FUNC_START(ai_q8_0_to_q4_0_blocks_fp16)
 .Lq84_done:
     ret
 FUNC_END(ai_q8_0_to_q4_0_blocks_fp16)
+
+FUNC_START(ai_quantize_q8_0_fp16)
+    lsr     x2, x2, #5
+    cbz     x2, .Lqq8_done
+    adr     x3, .Lconst_f32
+    ldr     q20, [x3]
+    dup     v21.4s, v20.s[1]
+    fmov    s22, #1.0
+    movi    v23.4s, #0
+    movi    v19.16b, #0x81
+
+.Lqq8_loop:
+    ldp     q24, q25, [x0], #32
+    ldp     q26, q27, [x0], #32
+    ldp     q28, q29, [x0], #32
+    ldp     q30, q31, [x0], #32
+
+    fabs    v4.4s, v24.4s
+    fabs    v5.4s, v25.4s
+    fabs    v6.4s, v26.4s
+    fabs    v7.4s, v27.4s
+    fmaxnm  v4.4s, v4.4s, v5.4s
+    fmaxnm  v6.4s, v6.4s, v7.4s
+    fabs    v5.4s, v28.4s
+    fabs    v7.4s, v29.4s
+    fmaxnm  v4.4s, v4.4s, v6.4s
+    fmaxnm  v5.4s, v5.4s, v7.4s
+    fabs    v6.4s, v30.4s
+    fabs    v7.4s, v31.4s
+    fmaxnm  v4.4s, v4.4s, v5.4s
+    fmaxnm  v6.4s, v6.4s, v7.4s
+    fmaxnm  v4.4s, v4.4s, v6.4s
+    fmaxnmv s4, v4.4s
+
+    fmul    s5, s4, s21
+    fcvt    h6, s5
+    str     h6, [x1]
+    fcmp    s5, #0.0
+    fdiv    s6, s22, s5
+    fcsel   s5, s6, s23, gt
+    dup     v5.4s, v5.s[0]
+
+    fmul    v24.4s, v24.4s, v5.4s
+    fmul    v25.4s, v25.4s, v5.4s
+    fmul    v26.4s, v26.4s, v5.4s
+    fmul    v27.4s, v27.4s, v5.4s
+    fcvtns  v24.4s, v24.4s
+    fcvtns  v25.4s, v25.4s
+    fcvtns  v26.4s, v26.4s
+    fcvtns  v27.4s, v27.4s
+    sqxtn   v4.4h, v24.4s
+    sqxtn2  v4.8h, v25.4s
+    sqxtn   v6.4h, v26.4s
+    sqxtn2  v6.8h, v27.4s
+    sqxtn   v0.8b, v4.8h
+    sqxtn2  v0.16b, v6.8h
+    smax    v0.16b, v0.16b, v19.16b
+
+    fmul    v28.4s, v28.4s, v5.4s
+    fmul    v29.4s, v29.4s, v5.4s
+    fmul    v30.4s, v30.4s, v5.4s
+    fmul    v31.4s, v31.4s, v5.4s
+    fcvtns  v28.4s, v28.4s
+    fcvtns  v29.4s, v29.4s
+    fcvtns  v30.4s, v30.4s
+    fcvtns  v31.4s, v31.4s
+    sqxtn   v4.4h, v28.4s
+    sqxtn2  v4.8h, v29.4s
+    sqxtn   v6.4h, v30.4s
+    sqxtn2  v6.8h, v31.4s
+    sqxtn   v1.8b, v4.8h
+    sqxtn2  v1.16b, v6.8h
+    smax    v1.16b, v1.16b, v19.16b
+
+    add     x3, x1, #2
+    stp     q0, q1, [x3]
+    add     x1, x1, #34
+
+    subs    x2, x2, #1
+    b.ne    .Lqq8_loop
+
+.Lqq8_done:
+    ret
+FUNC_END(ai_quantize_q8_0_fp16)

@@ -5,7 +5,7 @@
 #include <stdlib.h>
 #include "kernels.h"
 
-#define AI_MAX_THREADS 16
+#define AI_MAX_THREADS 64
 #define AI_SPIN_ITERS  200000
 
 static inline void cpu_relax(void)
