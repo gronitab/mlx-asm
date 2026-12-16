@@ -13,7 +13,7 @@
  *
  * Biased-pointer 2-block-unrolled SDOT+FP16 matvec (68 bytes/iter).
  */
-FUNC_START(ai_matvec_q8_0)
+FUNC_START(ai_matvec_q8_0_dotprod)
     cbz     x3, .Lq8_done
 
     add     x1, x1, #2                  /* W_qs = &W[0].qs[0] */
@@ -100,4 +100,4 @@ FUNC_START(ai_matvec_q8_0)
 
 .Lq8_done:
     ret
-FUNC_END(ai_matvec_q8_0)
+FUNC_END(ai_matvec_q8_0_dotprod)

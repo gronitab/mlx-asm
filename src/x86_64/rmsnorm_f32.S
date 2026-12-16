@@ -6,7 +6,7 @@
  *
  * Two-pass x86-64 AVX2/FMA RMSNorm (32 floats/iter).
  */
-FUNC_START(ai_rmsnorm_f32)
+FUNC_START(ai_rmsnorm_f32_avx2)
     testq   %rcx, %rcx
     jz      .Lxrms_done
 
@@ -132,4 +132,4 @@ FUNC_START(ai_rmsnorm_f32)
 .Lxrms_done:
     vzeroupper
     ret
-FUNC_END(ai_rmsnorm_f32)
+FUNC_END(ai_rmsnorm_f32_avx2)

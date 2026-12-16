@@ -432,6 +432,7 @@ static int test_metal_kernels(void)
 
 int main(void)
 {
+    printf("cpu isa: %s (caps=0x%x)\n", ai_cpu_isa_name(), ai_cpu_caps());
     int failures = 0;
     failures += test_matvec_f32();
     failures += test_matvec_q8_0();

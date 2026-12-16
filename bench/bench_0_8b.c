@@ -97,10 +97,10 @@ int main(void)
 #ifdef AI_HAS_METAL
     ai_metal_ctx *mctx = ai_metal_init("src/metal/kernels.metal");
     printf("=== Assembly Infer: 0.8B Model Side-by-Side Benchmark ===\n");
-    printf("CPU asm threads: %d | Metal GPU: %s\n\n", nthreads, mctx ? ai_metal_device_name(mctx) : "unavailable");
+    printf("CPU ISA: %s | threads: %d | Metal GPU: %s\n\n", ai_cpu_isa_name(), nthreads, mctx ? ai_metal_device_name(mctx) : "unavailable");
 #else
     printf("=== Assembly Infer: 0.8B Model Side-by-Side Benchmark ===\n");
-    printf("CPU asm threads: %d | Metal GPU: n/a (non-macOS)\n\n", nthreads);
+    printf("CPU ISA: %s | threads: %d | Metal GPU: n/a (non-macOS)\n\n", ai_cpu_isa_name(), nthreads);
 #endif
 
     /* -------------------- F32 -------------------- */

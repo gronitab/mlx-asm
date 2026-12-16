@@ -4,7 +4,7 @@
  * void ai_axpy_f32(float *dst, const float *src, float a, size_t n)
  * %rdi = dst, %rsi = src, %xmm0 = a, %rdx = n
  */
-FUNC_START(ai_axpy_f32)
+FUNC_START(ai_axpy_f32_avx2)
     vbroadcastss %xmm0, %ymm0
     cmpq    $16, %rdx
     jb      .Lxaxpy_check8
@@ -48,13 +48,13 @@ FUNC_START(ai_axpy_f32)
 .Lxaxpy_done:
     vzeroupper
     ret
-FUNC_END(ai_axpy_f32)
+FUNC_END(ai_axpy_f32_avx2)
 
 /*
  * void ai_add_f32(float *dst, const float *src, size_t n)
  * %rdi = dst, %rsi = src, %rdx = n
  */
-FUNC_START(ai_add_f32)
+FUNC_START(ai_add_f32_avx2)
     cmpq    $16, %rdx
     jb      .Lxadd_check8
 
@@ -97,13 +97,13 @@ FUNC_START(ai_add_f32)
 .Lxadd_done:
     vzeroupper
     ret
-FUNC_END(ai_add_f32)
+FUNC_END(ai_add_f32_avx2)
 
 /*
  * void ai_rope_apply_f32(float *head, const float *cos_tab, const float *sin_tab, size_t half)
  * %rdi = head, %rsi = cos_tab, %rdx = sin_tab, %rcx = half
  */
-FUNC_START(ai_rope_apply_f32)
+FUNC_START(ai_rope_apply_f32_avx2)
     leaq    (%rdi,%rcx,4), %r8          /* head + half */
     cmpq    $8, %rcx
     jb      .Lxrope_check1
@@ -152,4 +152,4 @@ FUNC_START(ai_rope_apply_f32)
 .Lxrope_done:
     vzeroupper
     ret
-FUNC_END(ai_rope_apply_f32)
+FUNC_END(ai_rope_apply_f32_avx2)

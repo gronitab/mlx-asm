@@ -6,7 +6,7 @@
  *
  * x86-64 AVX2/FMA 4-row tiled matvec (16 floats/iter across 4 rows).
  */
-FUNC_START(ai_matvec_f32)
+FUNC_START(ai_matvec_f32_avx2)
     pushq   %rbx
     pushq   %r12
     pushq   %r13
@@ -190,4 +190,4 @@ FUNC_START(ai_matvec_f32)
     popq    %r12
     popq    %rbx
     ret
-FUNC_END(ai_matvec_f32)
+FUNC_END(ai_matvec_f32_avx2)

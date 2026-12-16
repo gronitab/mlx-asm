@@ -1,6 +1,6 @@
 #include "../asm_macros.h"
 
-FUNC_START(ai_matmul_q8_0_b4)
+FUNC_START(ai_matmul_q8_0_b4_avx2)
     pushq   %rbx
     pushq   %rbp
     pushq   %r12
@@ -119,4 +119,4 @@ FUNC_START(ai_matmul_q8_0_b4)
     popq    %rbp
     popq    %rbx
     ret
-FUNC_END(ai_matmul_q8_0_b4)
+FUNC_END(ai_matmul_q8_0_b4_avx2)
