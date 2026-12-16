@@ -17,6 +17,7 @@ void  ai_matvec_q8_0_avx2(float *y, const ai_block_q8_0 *W, const ai_block_q8_0 
 void  ai_matmul_q8_0_b4_avx2(float *Y, const ai_block_q8_0 *W, const ai_block_q8_0 *X, size_t rows, size_t nblocks, size_t y_stride);
 void  ai_matvec_q8_0_avx512(float *y, const ai_block_q8_0 *W, const ai_block_q8_0 *x, size_t rows, size_t nblocks);
 void  ai_matmul_q8_0_b4_avx512(float *Y, const ai_block_q8_0 *W, const ai_block_q8_0 *X, size_t rows, size_t nblocks, size_t y_stride);
+void  ai_matvec_q4_0_avx2(float *y, const ai_block_q4_0 *W, const ai_block_q8_0 *x, size_t rows, size_t nblocks);
 void  ai_rmsnorm_f32_avx2(float *out, const float *x, const float *weight, size_t n, float eps);
 void  ai_axpy_f32_avx2(float *dst, const float *src, float a, size_t n);
 void  ai_add_f32_avx2(float *dst, const float *src, size_t n);
@@ -33,6 +34,7 @@ void  ai_matvec_f32_neon(float *y, const float *W, const float *x, size_t rows, 
 void  ai_matvec_q8_0_dotprod(float *y, const ai_block_q8_0 *W, const ai_block_q8_0 *x, size_t rows, size_t nblocks);
 void  ai_matmul_q8_0_b4_dotprod(float *Y, const ai_block_q8_0 *W, const ai_block_q8_0 *X, size_t rows, size_t nblocks, size_t y_stride);
 void  ai_matmul_q8_0_b4_i8mm(float *Y, const ai_block_q8_0 *W, const ai_block_q8_0 *X, size_t rows, size_t nblocks, size_t y_stride);
+void  ai_matvec_q4_0_dotprod(float *y, const ai_block_q4_0 *W, const ai_block_q8_0 *x, size_t rows, size_t nblocks);
 void  ai_quantize_q8_0_fp16(const float *src, ai_block_q8_0 *dst, size_t n);
 void  ai_rmsnorm_f32_neon(float *out, const float *x, const float *weight, size_t n, float eps);
 void  ai_axpy_f32_neon(float *dst, const float *src, float a, size_t n);
@@ -51,6 +53,7 @@ typedef struct {
     void  (*quantize_q8_0)(const float *, ai_block_q8_0 *, size_t);
     void  (*matvec_q8_0)(float *, const ai_block_q8_0 *, const ai_block_q8_0 *, size_t, size_t);
     void  (*matmul_q8_0_b4)(float *, const ai_block_q8_0 *, const ai_block_q8_0 *, size_t, size_t, size_t);
+    void  (*matvec_q4_0)(float *, const ai_block_q4_0 *, const ai_block_q8_0 *, size_t, size_t);
     void  (*rmsnorm_f32)(float *, const float *, const float *, size_t, float);
     void  (*axpy_f32)(float *, const float *, float, size_t);
     void  (*add_f32)(float *, const float *, size_t);
@@ -74,6 +77,7 @@ static void bind_scalar(void)
     g_ops.quantize_q8_0  = c_quantize_q8_0;
     g_ops.matvec_q8_0    = cvec_matvec_q8_0;
     g_ops.matmul_q8_0_b4 = c_matmul_q8_0_b4;
+    g_ops.matvec_q4_0    = c_matvec_q4_0;
     g_ops.rmsnorm_f32    = cvec_rmsnorm_f32;
     g_ops.axpy_f32       = c_axpy_f32;
     g_ops.add_f32        = c_add_f32;
@@ -143,6 +147,7 @@ static void bind_avx2(void)
     g_ops.quantize_q8_0  = ai_quantize_q8_0_avx2;
     g_ops.matvec_q8_0    = ai_matvec_q8_0_avx2;
     g_ops.matmul_q8_0_b4 = ai_matmul_q8_0_b4_avx2;
+    g_ops.matvec_q4_0    = ai_matvec_q4_0_avx2;
     g_ops.rmsnorm_f32    = ai_rmsnorm_f32_avx2;
     g_ops.axpy_f32       = ai_axpy_f32_avx2;
     g_ops.add_f32        = ai_add_f32_avx2;
@@ -203,6 +208,7 @@ static void bind_dotprod(void)
     g_ops.quantize_q8_0  = ai_quantize_q8_0_fp16;
     g_ops.matvec_q8_0    = ai_matvec_q8_0_dotprod;
     g_ops.matmul_q8_0_b4 = ai_matmul_q8_0_b4_dotprod;
+    g_ops.matvec_q4_0    = ai_matvec_q4_0_dotprod;
     g_ops.iq4nl_dequant  = ai_iq4nl_dequant_blocks_fp16;
     g_ops.q8_dequant_mul = ai_q8_0_dequant_mul_f32_fp16;
     g_ops.q8_dot_f32     = ai_q8_0_dot_f32_fp16;
@@ -322,6 +328,7 @@ void  ai_matvec_f32(float *y, const float *W, const float *x, size_t rows, size_
 void  ai_quantize_q8_0(const float *src, ai_block_q8_0 *dst, size_t n) { g_ops.quantize_q8_0(src, dst, n); }
 void  ai_matvec_q8_0(float *y, const ai_block_q8_0 *W, const ai_block_q8_0 *x, size_t rows, size_t nblocks) { g_ops.matvec_q8_0(y, W, x, rows, nblocks); }
 void  ai_matmul_q8_0_b4(float *Y, const ai_block_q8_0 *W, const ai_block_q8_0 *X, size_t rows, size_t nblocks, size_t y_stride) { g_ops.matmul_q8_0_b4(Y, W, X, rows, nblocks, y_stride); }
+void  ai_matvec_q4_0(float *y, const ai_block_q4_0 *W, const ai_block_q8_0 *x, size_t rows, size_t nblocks) { g_ops.matvec_q4_0(y, W, x, rows, nblocks); }
 void  ai_rmsnorm_f32(float *out, const float *x, const float *weight, size_t n, float eps) { g_ops.rmsnorm_f32(out, x, weight, n, eps); }
 void  ai_axpy_f32(float *dst, const float *src, float a, size_t n) { g_ops.axpy_f32(dst, src, a, n); }
 void  ai_add_f32(float *dst, const float *src, size_t n) { g_ops.add_f32(dst, src, n); }

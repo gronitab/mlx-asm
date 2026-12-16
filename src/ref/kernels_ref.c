@@ -134,6 +134,69 @@ void c_matmul_q8_0_b4(float *Y, const ai_block_q8_0 *W, const ai_block_q8_0 *X,
     }
 }
 
+void ref_matvec_q4_0(float *y, const ai_block_q4_0 *W, const ai_block_q8_0 *x, size_t rows, size_t nblocks)
+{
+    for (size_t r = 0; r < rows; r++) {
+        const ai_block_q4_0 *row = W + r * nblocks;
+        double acc = 0.0;
+        for (size_t b = 0; b < nblocks; b++) {
+            int32_t isum = 0;
+            for (int j = 0; j < 16; j++) {
+                uint8_t byte = row[b].qs[j];
+                int32_t w0 = (int32_t)(byte & 0x0fu) - 8;
+                int32_t w1 = (int32_t)(byte >> 4) - 8;
+                isum += w0 * (int32_t)x[b].qs[j] + w1 * (int32_t)x[b].qs[j + 16];
+            }
+            acc += (double)isum * (double)ai_fp16_to_f32(row[b].d) * (double)ai_fp16_to_f32(x[b].d);
+        }
+        y[r] = (float)acc;
+    }
+}
+
+void c_matvec_q4_0(float *y, const ai_block_q4_0 *W, const ai_block_q8_0 *x, size_t rows, size_t nblocks)
+{
+    for (size_t r = 0; r < rows; r++) {
+        const ai_block_q4_0 *row = W + r * nblocks;
+        float acc = 0.0f;
+        for (size_t b = 0; b < nblocks; b++) {
+            int32_t isum = 0;
+            for (int j = 0; j < 16; j++) {
+                uint8_t byte = row[b].qs[j];
+                int32_t w0 = (int32_t)(byte & 0x0fu) - 8;
+                int32_t w1 = (int32_t)(byte >> 4) - 8;
+                isum += w0 * (int32_t)x[b].qs[j] + w1 * (int32_t)x[b].qs[j + 16];
+            }
+            acc += (float)isum * (ai_fp16_to_f32(row[b].d) * ai_fp16_to_f32(x[b].d));
+        }
+        y[r] = acc;
+    }
+}
+
+void ai_matvec_f16(float *y, const uint16_t *W, const float *x, size_t rows, size_t cols)
+{
+    for (size_t r = 0; r < rows; r++) {
+        const uint16_t *row = W + r * cols;
+        float acc = 0.0f;
+        for (size_t c = 0; c < cols; c++) acc += ai_fp16_to_f32(row[c]) * x[c];
+        y[r] = acc;
+    }
+}
+
+void ai_matvec_bf16(float *y, const uint16_t *W, const float *x, size_t rows, size_t cols)
+{
+    for (size_t r = 0; r < rows; r++) {
+        const uint16_t *row = W + r * cols;
+        float acc = 0.0f;
+        for (size_t c = 0; c < cols; c++) {
+            uint32_t u = ((uint32_t)row[c]) << 16;
+            float w;
+            memcpy(&w, &u, 4);
+            acc += w * x[c];
+        }
+        y[r] = acc;
+    }
+}
+
 void ref_rmsnorm_f32(float *out, const float *x, const float *weight, size_t n, float eps)
 {
     double ss = 0.0;

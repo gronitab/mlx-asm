@@ -144,6 +144,47 @@ static int test_matmul_q8_0_b4(void)
     return failures;
 }
 
+static int test_matvec_q4_0(void)
+{
+    const size_t shapes[][2] = {
+        {1, 32}, {3, 64}, {4, 32}, {7, 128}, {65, 256}, {1024, 1024}
+    };
+    int failures = 0;
+    for (size_t k = 0; k < sizeof(shapes) / sizeof(shapes[0]); k++) {
+        size_t rows = shapes[k][0];
+        size_t cols = shapes[k][1];
+        size_t nb = cols / AI_QK4_0;
+
+        float *Wf = alloc_random_f32(rows * cols, 220 + (unsigned)k);
+        float *xf = alloc_random_f32(cols, 320 + (unsigned)k);
+        ai_block_q8_0 *Wq8 = malloc(rows * nb * sizeof(ai_block_q8_0));
+        ai_block_q4_0 *Wq4 = malloc(rows * nb * sizeof(ai_block_q4_0));
+        ai_block_q8_0 *xq = malloc(nb * sizeof(ai_block_q8_0));
+        ai_quantize_q8_0(Wf, Wq8, rows * cols);
+        ai_q8_0_to_q4_0_blocks(Wq8, Wq4, rows * nb);
+        ai_quantize_q8_0(xf, xq, cols);
+
+        float *ref = calloc(rows, sizeof(float));
+        float *got = calloc(rows, sizeof(float));
+        float *got_mt = calloc(rows, sizeof(float));
+
+        ref_matvec_q4_0(ref, Wq4, xq, rows, nb);
+        ai_matvec_q4_0(got, Wq4, xq, rows, nb);
+        ai_matvec_q4_0_mt(got_mt, Wq4, xq, rows, nb, 4);
+
+        float tol = 1e-4f * (float)(cols + 1);
+        float d1 = max_abs_diff(ref, got, rows);
+        float d2 = max_abs_diff(ref, got_mt, rows);
+        int ok = (d1 <= tol) && (d2 <= tol);
+        printf("matvec_q4_0 %4zux%-4zu  max_diff=%.2e  mt_diff=%.2e  %s\n",
+               rows, cols, d1, d2, ok ? "ok" : "FAIL");
+        failures += !ok;
+
+        free(Wf); free(xf); free(Wq8); free(Wq4); free(xq); free(ref); free(got); free(got_mt);
+    }
+    return failures;
+}
+
 static int test_rmsnorm_f32(void)
 {
     const size_t sizes[] = {1, 3, 4, 15, 16, 33, 128, 1024, 3072};
@@ -437,6 +478,7 @@ int main(void)
     failures += test_matvec_f32();
     failures += test_matvec_q8_0();
     failures += test_matmul_q8_0_b4();
+    failures += test_matvec_q4_0();
     failures += test_rmsnorm_f32();
     failures += test_vec_ops();
 #ifdef AI_HAS_METAL

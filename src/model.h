@@ -14,20 +14,26 @@ typedef enum {
 } ai_backend_t;
 
 typedef struct {
-    const float *attn_norm;      /* [n_embd] (zero-copy mmap pointer) */
-    const float *ffn_norm;       /* [n_embd] */
-    const float *attn_q_norm;    /* [head_dim] (Qwen3, optional) */
-    const float *attn_k_norm;    /* [head_dim] (Qwen3, optional) */
+    const void *data;
+    uint32_t type;
+} ai_weight_t;
 
-    const ai_block_q8_0 *wq;     /* [q_dim, n_embd] (zero-copy mmap pointer) */
-    const ai_block_q8_0 *wk;     /* [kv_dim, n_embd] */
-    const ai_block_q8_0 *wv;     /* [kv_dim, n_embd] */
-    const ai_block_q8_0 *wo;     /* [n_embd, q_dim] */
-    const ai_block_q8_0 *wgate;  /* [n_ff, n_embd] */
-    const ai_block_q8_0 *wup;    /* [n_ff, n_embd] */
-    const ai_block_q8_0 *wdown;  /* [n_embd, n_ff] */
+typedef struct {
+    const float *attn_norm;
+    const float *ffn_norm;
+    const float *attn_q_norm;
+    const float *attn_k_norm;
 
-    /* Byte offsets inside g->mmap_base (used directly by zero-copy Metal GPU) */
+    const ai_block_q8_0 *wq;
+    const ai_block_q8_0 *wk;
+    const ai_block_q8_0 *wv;
+    const ai_block_q8_0 *wo;
+    const ai_block_q8_0 *wgate;
+    const ai_block_q8_0 *wup;
+    const ai_block_q8_0 *wdown;
+
+    ai_weight_t wq_g, wk_g, wv_g, wo_g, wgate_g, wup_g, wdown_g;
+
     size_t off_attn_norm, off_ffn_norm, off_q_norm, off_k_norm;
     size_t off_wq, off_wk, off_wv, off_wo, off_wgate, off_wup, off_wdown;
 } ai_layer_t;
@@ -53,6 +59,9 @@ typedef struct {
 
     const ai_block_q8_0 *tok_embd;
     const ai_block_q8_0 *lm_head;
+    ai_weight_t tok_embd_g;
+    ai_weight_t lm_head_g;
+    int all_q8_0;
     const float *output_norm;
     size_t off_tok_embd, off_lm_head, off_output_norm;
 

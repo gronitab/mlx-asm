@@ -71,6 +71,13 @@ void c_matmul_q8_0_b4(float *Y, const ai_block_q8_0 *W, const ai_block_q8_0 *X,
 void ai_matmul_q8_0_b4_mt(float *Y, const ai_block_q8_0 *W, const ai_block_q8_0 *X,
                           size_t rows, size_t nblocks, size_t y_stride, int nthreads);
 
+void ai_matvec_q4_0(float *y, const ai_block_q4_0 *W, const ai_block_q8_0 *x, size_t rows, size_t nblocks);
+void ref_matvec_q4_0(float *y, const ai_block_q4_0 *W, const ai_block_q8_0 *x, size_t rows, size_t nblocks);
+void c_matvec_q4_0(float *y, const ai_block_q4_0 *W, const ai_block_q8_0 *x, size_t rows, size_t nblocks);
+void ai_matvec_q4_0_mt(float *y, const ai_block_q4_0 *W, const ai_block_q8_0 *x, size_t rows, size_t nblocks, int nthreads);
+void ai_matvec_f16(float *y, const uint16_t *W, const float *x, size_t rows, size_t cols);
+void ai_matvec_bf16(float *y, const uint16_t *W, const float *x, size_t rows, size_t cols);
+
 void ai_rmsnorm_f32(float *out, const float *x, const float *weight, size_t n, float eps);
 void ref_rmsnorm_f32(float *out, const float *x, const float *weight, size_t n, float eps);
 void c_rmsnorm_f32(float *out, const float *x, const float *weight, size_t n, float eps);
