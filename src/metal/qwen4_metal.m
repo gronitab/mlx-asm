@@ -1865,6 +1865,7 @@ static int q4_engine_build_gen_block(
                             CONV_M(L->ffn_down_shexp, 2048, 512);
                             #undef CONV_M
                             #undef CONV_E
+                            if (xc_mib()) msync(mp, total_file, MS_SYNC);
                         }
                         if (w == 3) {
                             q4_q8_to_q4p_mat(out_weight.cpu_ptr, mp + off, 248320, 2048);
@@ -1883,20 +1884,34 @@ static int q4_engine_build_gen_block(
             tq4_mmap = mmap(NULL, total_file, PROT_READ, MAP_PRIVATE, fd, 0);
             close(fd);
             if (tq4_mmap && tq4_mmap != MAP_FAILED) {
-                madvise(tq4_mmap, total_file, MADV_WILLNEED);
+                if (!xc_mib()) madvise(tq4_mmap, total_file, MADV_WILLNEED);
                 tq4_mmap_sz = total_file;
+                if (xc_mib()) {
+                    int xfd = open(cache_path, O_RDONLY);
+                    if (xfd < 0) { perror(cache_path); return -1; }
+                    if (!getenv("MLXASM_EXPERT_PAGE_CACHE")) fcntl(xfd, F_NOCACHE, 1);
+                    eng->xc_fd[Q4_MAX_SHARDS - 1] = xfd;
+                }
                 b_tq4_wins = [NSMutableArray arrayWithCapacity:4];
                 q4_layer_t *ml = eng->layers;
                 for (int w = 0; w < 4; w++) {
-                    id<MTLBuffer> wb = [dev newBufferWithBytesNoCopy:(uint8_t *)tq4_mmap + win_off[w]
+                    /* With experts on disk, copy the dense weights into one compact buffer and leave the experts in the file */
+                    const size_t exp_bytes = (size_t)10 * 3 * 256 * 512 * 2048 / 32 * 18;
+                    id<MTLBuffer> wb = xc_mib() ? q4_alloc_lazy(dev, win_bytes[w] - exp_bytes)
+                                                : [dev newBufferWithBytesNoCopy:(uint8_t *)tq4_mmap + win_off[w]
                                                               length:win_bytes[w]
                                                              options:MTLResourceStorageModeShared
                                                          deallocator:nil];
+                    if (!wb) { fprintf(stderr, "[TARGET_Q4] no memory for window %d\n", w); return -1; }
                     [b_tq4_wins addObject:wb];
-                    size_t off = 0;
+                    size_t off = 0, dense = 0;
                     for (int l = w * 10; l < (w + 1) * 10; l++) {
                         q4_layer_t *L = &ml[l];
-                        #define BIND_Q4P(sl, ne) do { size_t _nb = (size_t)(ne) / 32; (sl).buf = wb; (sl).off = off; (sl).ggml_type = 22; off += _nb * 18; } while(0)
+                        #define BIND_Q4P(sl, ne) do { size_t _nb = (size_t)(ne) / 32 * 18; (sl).ggml_type = 22; \
+                            if (!xc_mib()) { (sl).buf = wb; (sl).off = off; } \
+                            else if ((size_t)(ne) == (size_t)256 * 512 * 2048) { (sl).shard = Q4_MAX_SHARDS - 1; (sl).file_off = win_off[w] + off; } \
+                            else { memcpy((uint8_t *)[wb contents] + dense, (uint8_t *)tq4_mmap + win_off[w] + off, _nb); (sl).buf = wb; (sl).off = dense; dense += _nb; } \
+                            off += _nb; } while(0)
                         if (L->is_gdn) {
                             BIND_Q4P(L->attn_qkv_gate, (size_t)2048 * 12288);
                             BIND_Q4P(L->ssm_out,       (size_t)4096 * 2048);
@@ -1916,8 +1931,9 @@ static int q4_engine_build_gen_block(
                     }
                     if (w == 3) {
                         out_weight.buf = wb;
-                        out_weight.off = off;
+                        out_weight.off = xc_mib() ? dense : off;
                         out_weight.ggml_type = 22;
+                        if (xc_mib()) memcpy((uint8_t *)[wb contents] + dense, (uint8_t *)tq4_mmap + win_off[w] + off, lm_q4p_sz);
                         off += lm_q4p_sz;
                     }
                 }
@@ -2345,15 +2361,16 @@ static int q4_engine_build_gen_block(
 
     /* Routed experts on disk, with the recently used ones in memory */
     if (xc_mib()) {
-        if (use_target_q4 || q8p_full_ready || layers[0].ffn_gate_exps.ggml_type != 8) {
-            fprintf(stderr, "[EXPERTS] the disk cache supports only the plain Q8_0 target for now\n");
+        const uint32_t ty = layers[0].ffn_gate_exps.ggml_type; /* 8 = Q8_0, 22 = planar 4-bit */
+        if (q8p_full_ready || (use_target_q4 ? ty != 22 : ty != 8)) {
+            fprintf(stderr, "[EXPERTS] the disk cache supports the Q8_0 and the 4-bit target only (type %u)\n", ty);
             return -1;
         }
         for (int l = 0; l < 40; l++) {
             const q4_slice_t *sl[3] = { &layers[l].ffn_gate_exps, &layers[l].ffn_up_exps, &layers[l].ffn_down_exps };
             for (int k = 0; k < 3; k++) eng->xc.src[l][k] = (xc_src_t){ eng->xc_fd[sl[k]->shard], sl[k]->file_off };
         }
-        if (xc_init(&eng->xc, dev, (size_t)512 * 2048 / 32 * 34, xc_mib(), b_moe_n_uniq, b_moe_u_exp) != 0) return -1;
+        if (xc_init(&eng->xc, dev, (size_t)512 * 2048 / 32 * (use_target_q4 ? 18 : 34), xc_mib(), b_moe_n_uniq, b_moe_u_exp) != 0) return -1;
         eng->use_xc = 1;
     }
     xc_t *xc = eng->use_xc ? &eng->xc : NULL;
