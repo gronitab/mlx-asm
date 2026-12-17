@@ -183,6 +183,9 @@ static int sp_init(sp_t *s, id<MTLDevice> dev)
     }
     setsockopt(s->fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
     setsockopt(s->fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+    int idle = 20;                      /* notice a Mac that went to sleep */
+    setsockopt(s->fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+    setsockopt(s->fd, IPPROTO_TCP, TCP_KEEPALIVE, &idle, sizeof(idle));
     if (!s->far) {                      /* a step takes well under a second; the far side may wait for hours */
         struct timeval tv = {60, 0};
         setsockopt(s->fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
