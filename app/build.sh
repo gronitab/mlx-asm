@@ -7,6 +7,8 @@
 set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 OUT=${OUT:-$ROOT/build/app}
+mkdir -p "$OUT"
+OUT=$(cd "$OUT" && pwd) # the steps below run in other folders
 APP="$OUT/QwenSplit.app"
 RES="$APP/Contents/Resources"
 rm -rf "$APP"
