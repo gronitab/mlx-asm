@@ -44,6 +44,25 @@ int main(void)
     if (xc_init(&c, dev, STRIDE, 1, n, u) == 0) { printf("FAIL: accepted a cache that is too small\n"); return 1; }
     memset(&c.n_slots, 0, sizeof(c.n_slots));
     if (xc_init(&c, dev, STRIDE, 8, n, u) != 0) return 1;
+
+    /* A hot, full cache: the clock hand must pass over the slots this very layer uses. */
+    int32_t *ids = u.contents;
+    for (uint32_t l = 0; l < 11; l++) for (int32_t e0 = 0; e0 < 256; e0 += 64) {
+        *(uint32_t *)n.contents = 64;
+        for (int32_t i = 0; i < 64; i++) ids[i] = e0 + i;
+        xc_serve(&c, l);
+    }
+    memset(c.heat, 7, c.n_slots);
+    int32_t ask[64];
+    for (int32_t i = 0; i < 64; i++) ids[i] = ask[i] = i < 32 ? 192 + i : i; /* 32 are in memory, 32 are not */
+    c.hand = (uint32_t)c.slot_of[10][192];
+    for (int32_t i = 32; i < 64; i++) if (c.slot_of[10][i] >= 0) { c.owner[c.slot_of[10][i]] = -1; c.slot_of[10][i] = -1; }
+    xc_serve(&c, 10);
+    for (int32_t i = 0; i < 64; i++) for (uint32_t k = 0; k < 3; k++)
+        if (((const uint32_t *)c.buf[k].contents)[(size_t)ids[i] * 1024 + 5] != word(10, k, (uint32_t)ask[i], 5)) {
+            printf("FAILED: expert %d was replaced while in use\n", ask[i]); return 1;
+        }
+
     xc_set_active(&c, 1);
 
     /* Each command buffer runs 3 layers. Some are dropped, and some pairs run in reverse order. */
