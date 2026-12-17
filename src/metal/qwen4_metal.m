@@ -18,6 +18,7 @@
 #include "../qwen4.h"
 #include "../tokenizer.h"
 #include "expert_cache.h"
+#include "split.h"
 
 #define Q4_MAX_SHARDS 8
 #define Q4_MAX_WINDOWS 256
@@ -1082,6 +1083,8 @@ struct q4_engine {
     q4_gen_block_t   gen_block;
     void           (^cleanup_block)(void);
     xc_t             xc;
+    sp_t     sp;                 /* the other Mac */
+    int      use_sp;
     int              use_xc;
     int              xc_fd[Q4_MAX_SHARDS];
 };
@@ -2374,6 +2377,13 @@ static int q4_engine_build_gen_block(
         eng->use_xc = 1;
     }
     xc_t *xc = eng->use_xc ? &eng->xc : NULL;
+    if (sp_wanted()) {
+        if (getenv("MLXASM_TREE")) { fprintf(stderr, "[SPLIT] tree drafting does not work across two Macs\n"); return -1; }
+        eng->sp.hc = b_res_hc_nt; eng->sp.feats = b_target_feats; eng->sp.argmax = b_argmax_nt;
+        eng->sp.topk_id = b_topk_o_id; eng->sp.topk_v = b_topk_o_v; eng->sp.logits = b_logits_nt;
+        if (sp_init(&eng->sp, dev) != 0) return -1;
+        eng->use_sp = 1;
+    }
 
     const char *dump_layer_path = getenv("MLXASM_DUMP_LAYER_STATES");
     id<MTLBuffer> b_layer_dump = (dump_layer_path && dump_layer_path[0])
@@ -2789,6 +2799,84 @@ static int q4_engine_build_gen_block(
             [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
         };
     const int use_serial_enc = (getenv("MLXASM_SERIAL_ENC") != NULL && atoi(getenv("MLXASM_SERIAL_ENC")) != 0);
+    void (^enc_df_inject_layer)(id<MTLComputeCommandEncoder>, int, uint32_t, uint32_t) =
+        ^(id<MTLComputeCommandEncoder> enc, int l, uint32_t pos0, uint32_t nt) {
+                    if (l == 36) {
+                        enc_gemv(enc, df_fc_q4p, b_target_feats, 0, b_df_inp_g, 10240, 2048, nt);
+                    } else if (l == 37) {
+                        [enc setComputePipelineState:p_rms_norm_nt];
+                        [enc setBuffer:b_df_inp_g offset:0 atIndex:0];
+                        [enc setBuffer:df_enc_norm.buf offset:df_enc_norm.off atIndex:1];
+                        [enc setBuffer:b_df_inp_g_norm offset:0 atIndex:2];
+                        [enc dispatchThreadgroups:MTLSizeMake(nt, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    } else if (l == 38) {
+                        for (int il = 0; il < 5; il++) {
+                            const q4_df_layer_t *D = &df_layers[il];
+                            NSUInteger ioff = (NSUInteger)il * Q4_MAX_NT * 256 * 4;
+                            if (D->attn_k.ggml_type == 28) {
+                                uint32_t kcfg[3] = {2048, 256, nt};
+                                [enc setComputePipelineState:p_mm_q8p_nt4_8r];
+                                [enc setBytes:kcfg length:12 atIndex:0];
+                                [enc setBuffer:D->attn_k.buf offset:D->attn_k.off atIndex:1];
+                                [enc setBuffer:b_df_inp_g_norm offset:0 atIndex:2];
+                                [enc setBuffer:b_df_inj_k offset:ioff atIndex:3];
+                                [enc dispatchThreadgroups:MTLSizeMake(32, (nt + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                                [enc setBuffer:D->attn_v.buf offset:D->attn_v.off atIndex:1];
+                                [enc setBuffer:b_df_inj_v offset:ioff atIndex:3];
+                                [enc dispatchThreadgroups:MTLSizeMake(32, (nt + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                            } else {
+                                [enc setComputePipelineState:p_mm_q4_nt4];
+                                if (nt <= 8) {
+                                    uint32_t kcfg[3] = {2048, 256, nt};
+                                    [enc setBytes:kcfg length:12 atIndex:0];
+                                    [enc setBuffer:D->attn_k.buf offset:D->attn_k.off atIndex:1];
+                                    [enc setBuffer:b_df_inp_g_norm offset:0 atIndex:2];
+                                    [enc setBuffer:b_df_inj_k offset:ioff atIndex:3];
+                                    [enc dispatchThreadgroups:MTLSizeMake(8, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                                    [enc setBuffer:D->attn_v.buf offset:D->attn_v.off atIndex:1];
+                                    [enc setBuffer:b_df_inj_v offset:ioff atIndex:3];
+                                    [enc dispatchThreadgroups:MTLSizeMake(8, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                                } else {
+                                    uint32_t kcfg0[3] = {2048, 256, 8};
+                                    uint32_t kcfg1[3] = {2048, 256, nt - 8};
+                                    [enc setBytes:kcfg0 length:12 atIndex:0];
+                                    [enc setBuffer:D->attn_k.buf offset:D->attn_k.off atIndex:1];
+                                    [enc setBuffer:b_df_inp_g_norm offset:0 atIndex:2];
+                                    [enc setBuffer:b_df_inj_k offset:ioff atIndex:3];
+                                    [enc dispatchThreadgroups:MTLSizeMake(8, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                                    [enc setBuffer:D->attn_v.buf offset:D->attn_v.off atIndex:1];
+                                    [enc setBuffer:b_df_inj_v offset:ioff atIndex:3];
+                                    [enc dispatchThreadgroups:MTLSizeMake(8, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                                    [enc setBytes:kcfg1 length:12 atIndex:0];
+                                    [enc setBuffer:D->attn_k.buf offset:D->attn_k.off atIndex:1];
+                                    [enc setBuffer:b_df_inp_g_norm offset:8 * 2048 * 4 atIndex:2];
+                                    [enc setBuffer:b_df_inj_k offset:ioff + 8 * 256 * 4 atIndex:3];
+                                    [enc dispatchThreadgroups:MTLSizeMake(8, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                                    [enc setBuffer:D->attn_v.buf offset:D->attn_v.off atIndex:1];
+                                    [enc setBuffer:b_df_inj_v offset:ioff + 8 * 256 * 4 atIndex:3];
+                                    [enc dispatchThreadgroups:MTLSizeMake(8, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                                }
+                            }
+                        }
+                    } else if (l == 39) {
+                        for (int il = 0; il < 5; il++) {
+                            const q4_df_layer_t *D = &df_layers[il];
+                            NSUInteger ioff = (NSUInteger)il * Q4_MAX_NT * 256 * 4;
+                            [enc setComputePipelineState:p_df_kv_inj];
+                            [enc setBytes:&pos0 length:4 atIndex:0];
+                            [enc setBuffer:b_df_inj_k offset:ioff atIndex:1];
+                            [enc setBuffer:b_df_inj_v offset:ioff atIndex:2];
+                            [enc setBuffer:D->attn_k_norm.buf offset:D->attn_k_norm.off atIndex:3];
+                            [enc setBuffer:b_df_k_cache[il] offset:0 atIndex:4];
+                            [enc setBuffer:b_df_v_cache[il] offset:0 atIndex:5];
+                            [enc dispatchThreadgroups:MTLSizeMake(2, nt, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        }
+                    }
+        };
+
+    sp_t *sp = eng->use_sp ? &eng->sp : NULL;
+    const int sp_near = sp && !sp->far, sp_far = sp && sp->far;
+    __block int far_first = 0;      /* far side: its first layer in this step */
     id<MTLCommandBuffer> (^encode_verify_nt)(uint32_t, uint32_t, int, int, int) =
         ^id<MTLCommandBuffer>(uint32_t pos0, uint32_t nt, int cur_ssm, int compute_logits, int capture_feats) {
             int nxt_ssm = cur_ssm ^ 1;
@@ -2799,6 +2887,7 @@ static int q4_engine_build_gen_block(
 
             const uint32_t bell = xc ? xc_begin(xc) : 0;
 
+            if (!sp_far) {
             [enc setComputePipelineState:p_embed_nt];
             [enc setBuffer:b_tok_nt offset:0 atIndex:0];
             [enc setBuffer:tok_embd.buf offset:tok_embd.off atIndex:1];
@@ -2808,6 +2897,7 @@ static int q4_engine_build_gen_block(
             enc_gemv(enc, ple_key, b_ple_emb_nt, 0, b_ple_key_nt, 2048, 8192, nt);
             enc_gemv(enc, ple_val, b_ple_emb_nt, 0, b_ple_val_nt, 2048, 2048, nt);
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            }
             if (dump_layers_active && b_layer_dump) {
                 uint32_t slot0 = 0;
                 [enc setComputePipelineState:p_copy_layer_st];
@@ -2818,6 +2908,19 @@ static int q4_engine_build_gen_block(
             }
 
             for (int l = 0; l < 40; l++) {
+                if (sp_far && l < far_first) continue;
+                if (sp_near && l >= (int)sp->k) {
+                    if (l == (int)sp->k) {
+                        sp_step_t m = {SP_MAGIC, sp->k, pos0, nt, (uint32_t)(compute_logits != 0), (uint32_t)(capture_feats != 0),
+                                       (uint32_t)(compute_logits && sp->want_logits && (verify_gpu_topk == 0 || capture_feats == 1)), verify_gpu_topk};
+                        enc = sp_exchange(sp, m, cb, enc);
+                    }
+                    if (capture_feats == 2 && l >= 36) {
+                        enc_df_inject_layer(enc, l, pos0, nt);
+                        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    }
+                    continue;
+                }
                 if (l == 1) {
                     /* b_ple_key_nt and b_ple_val_nt were already computed concurrently with p_embed_nt! */
                     if (verify_is_tree) {
@@ -2852,7 +2955,7 @@ static int q4_engine_build_gen_block(
 
                 const q4_layer_t *L = &layers[l];
                 /* Layer 0 needs fresh norm; layer 1 was modified by PLE; layers 2..39 ALREADY have fused norm when MMA HC active! */
-                int skip_attn_norm = (nt > coal_hc_max && l >= 2);
+                int skip_attn_norm = (nt > coal_hc_max && l >= 2 && !(sp_far && l == far_first));
                 enc_hc_nt(enc, L->hc_attn_norm, L->hc_attn_down, L->hc_attn_up, 260, nt, skip_attn_norm);
                 /* Qwen4 DFlash2 taps post-attn-HC mixed state (b_cur_nt) at layers 20,24,28,32,36 (traces 19,23,27,31,35)! */
                 if (capture_feats && (l == 20 || l == 24 || l == 28 || l == 32 || l == 36)) {
@@ -3559,79 +3662,7 @@ static int q4_engine_build_gen_block(
                 }
                 [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
                 /* Speculative DFlash2 K/V inject overlapped across layers 36..39 (0 extra barriers, 0 d_commit cost!) */
-                if (capture_feats == 2) {
-                    if (l == 36) {
-                        enc_gemv(enc, df_fc_q4p, b_target_feats, 0, b_df_inp_g, 10240, 2048, nt);
-                    } else if (l == 37) {
-                        [enc setComputePipelineState:p_rms_norm_nt];
-                        [enc setBuffer:b_df_inp_g offset:0 atIndex:0];
-                        [enc setBuffer:df_enc_norm.buf offset:df_enc_norm.off atIndex:1];
-                        [enc setBuffer:b_df_inp_g_norm offset:0 atIndex:2];
-                        [enc dispatchThreadgroups:MTLSizeMake(nt, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                    } else if (l == 38) {
-                        for (int il = 0; il < 5; il++) {
-                            const q4_df_layer_t *D = &df_layers[il];
-                            NSUInteger ioff = (NSUInteger)il * Q4_MAX_NT * 256 * 4;
-                            if (D->attn_k.ggml_type == 28) {
-                                uint32_t kcfg[3] = {2048, 256, nt};
-                                [enc setComputePipelineState:p_mm_q8p_nt4_8r];
-                                [enc setBytes:kcfg length:12 atIndex:0];
-                                [enc setBuffer:D->attn_k.buf offset:D->attn_k.off atIndex:1];
-                                [enc setBuffer:b_df_inp_g_norm offset:0 atIndex:2];
-                                [enc setBuffer:b_df_inj_k offset:ioff atIndex:3];
-                                [enc dispatchThreadgroups:MTLSizeMake(32, (nt + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                                [enc setBuffer:D->attn_v.buf offset:D->attn_v.off atIndex:1];
-                                [enc setBuffer:b_df_inj_v offset:ioff atIndex:3];
-                                [enc dispatchThreadgroups:MTLSizeMake(32, (nt + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                            } else {
-                                [enc setComputePipelineState:p_mm_q4_nt4];
-                                if (nt <= 8) {
-                                    uint32_t kcfg[3] = {2048, 256, nt};
-                                    [enc setBytes:kcfg length:12 atIndex:0];
-                                    [enc setBuffer:D->attn_k.buf offset:D->attn_k.off atIndex:1];
-                                    [enc setBuffer:b_df_inp_g_norm offset:0 atIndex:2];
-                                    [enc setBuffer:b_df_inj_k offset:ioff atIndex:3];
-                                    [enc dispatchThreadgroups:MTLSizeMake(8, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                                    [enc setBuffer:D->attn_v.buf offset:D->attn_v.off atIndex:1];
-                                    [enc setBuffer:b_df_inj_v offset:ioff atIndex:3];
-                                    [enc dispatchThreadgroups:MTLSizeMake(8, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                                } else {
-                                    uint32_t kcfg0[3] = {2048, 256, 8};
-                                    uint32_t kcfg1[3] = {2048, 256, nt - 8};
-                                    [enc setBytes:kcfg0 length:12 atIndex:0];
-                                    [enc setBuffer:D->attn_k.buf offset:D->attn_k.off atIndex:1];
-                                    [enc setBuffer:b_df_inp_g_norm offset:0 atIndex:2];
-                                    [enc setBuffer:b_df_inj_k offset:ioff atIndex:3];
-                                    [enc dispatchThreadgroups:MTLSizeMake(8, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                                    [enc setBuffer:D->attn_v.buf offset:D->attn_v.off atIndex:1];
-                                    [enc setBuffer:b_df_inj_v offset:ioff atIndex:3];
-                                    [enc dispatchThreadgroups:MTLSizeMake(8, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                                    [enc setBytes:kcfg1 length:12 atIndex:0];
-                                    [enc setBuffer:D->attn_k.buf offset:D->attn_k.off atIndex:1];
-                                    [enc setBuffer:b_df_inp_g_norm offset:8 * 2048 * 4 atIndex:2];
-                                    [enc setBuffer:b_df_inj_k offset:ioff + 8 * 256 * 4 atIndex:3];
-                                    [enc dispatchThreadgroups:MTLSizeMake(8, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                                    [enc setBuffer:D->attn_v.buf offset:D->attn_v.off atIndex:1];
-                                    [enc setBuffer:b_df_inj_v offset:ioff + 8 * 256 * 4 atIndex:3];
-                                    [enc dispatchThreadgroups:MTLSizeMake(8, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                                }
-                            }
-                        }
-                    } else if (l == 39) {
-                        for (int il = 0; il < 5; il++) {
-                            const q4_df_layer_t *D = &df_layers[il];
-                            NSUInteger ioff = (NSUInteger)il * Q4_MAX_NT * 256 * 4;
-                            [enc setComputePipelineState:p_df_kv_inj];
-                            [enc setBytes:&pos0 length:4 atIndex:0];
-                            [enc setBuffer:b_df_inj_k offset:ioff atIndex:1];
-                            [enc setBuffer:b_df_inj_v offset:ioff atIndex:2];
-                            [enc setBuffer:D->attn_k_norm.buf offset:D->attn_k_norm.off atIndex:3];
-                            [enc setBuffer:b_df_k_cache[il] offset:0 atIndex:4];
-                            [enc setBuffer:b_df_v_cache[il] offset:0 atIndex:5];
-                            [enc dispatchThreadgroups:MTLSizeMake(2, nt, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                        }
-                    }
-                }
+                if (capture_feats == 2) enc_df_inject_layer(enc, l, pos0, nt);
                 if (dump_layers_active && b_layer_dump) {
                     uint32_t lslot = (uint32_t)(l + 1);
                     [enc setComputePipelineState:p_copy_layer_st];
@@ -3642,7 +3673,7 @@ static int q4_engine_build_gen_block(
                 }
             }
 
-            if (compute_logits) {
+            if (compute_logits && !sp_near) {
                 enc_hc_nt(enc, out_hc_norm, out_hc_down, out_hc_up, 256, nt, (nt > coal_hc_max));
 
                 if (use_fused_lm && out_weight.ggml_type == 28 && nt > coal_q8p_max && nt <= 8 && verify_gpu_topk > 0) {
@@ -4827,6 +4858,56 @@ static int q4_engine_build_gen_block(
         }
     };
 
+    if (sp) sp->want_logits = do_sample;
+    if (sp_far) {
+        uint32_t last_pos = 0, last_nt = 0;
+        fprintf(stderr, "[SPLIT] ready for work\n");
+        for (;;) @autoreleasepool {
+            sp_step_t m;
+            sp_recv(sp->fd, &m, sizeof(m));
+            errno = 0;
+            if (m.magic != SP_MAGIC || m.nt < 1 || m.nt > SP_MAX_NT || m.k < 2 || m.k > 39 || m.topk > SP_TOPK ||
+                (size_t)m.pos0 + m.nt >= max_ctx) sp_die("the other Mac asked for something impossible");
+            sp_recv(sp->fd, [b_res_hc_nt contents], (size_t)m.nt * SP_HC * 4);
+            uint64_t t0 = sp_now();
+            id<MTLCommandBuffer> cbc = nil;
+            if (m.pos0 == 0) {          /* a new conversation */
+                ssm_cur = 0;
+                memset([b_gdn_ssm[0] contents], 0, SZ_SSM);
+                memset([b_gdn_conv_all contents], 0, SZ_CONV);
+                for (int a = 0; a < 10; a++) memset([b_idx_k_tail[a] contents], 0, 32 * 128 * sizeof(float));
+            } else {                    /* keep the tokens of the previous step that were accepted */
+                uint32_t n_acc = m.pos0 - last_pos;
+                if (m.pos0 <= last_pos || n_acc > last_nt) sp_die("the position of the other Mac does not follow from the last step");
+                cbc = [queue commandBufferWithUnretainedReferences];
+                id<MTLComputeCommandEncoder> e = [cbc computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                encode_commit_and_inject(e, last_pos, n_acc, last_nt, 0);
+                [e endEncoding];
+                [cbc commit];
+                [cbc waitUntilCompleted]; /* Metal does not track these buffers, so the next step could start too early */
+            }
+            far_first = (int)m.k;
+            verify_gpu_topk = m.topk;
+            if (xc) xc_set_active(xc, 1);
+            id<MTLCommandBuffer> cbs = encode_verify_nt(m.pos0, m.nt, ssm_cur, (int)m.head, m.feats ? 1 : 0);
+            [cbs commit];
+            [cbs waitUntilCompleted];
+            if (xc) xc_set_active(xc, 0);
+            if ([cbs status] != MTLCommandBufferStatusCompleted || (cbc && [cbc status] != MTLCommandBufferStatusCompleted))
+                sp_die("the GPU reported an error");
+            last_pos = m.pos0; last_nt = m.nt;
+            sp_reply_t r = {SP_MAGIC, m.nt, sp_now() - t0};
+            sp_send(sp->fd, &r, sizeof(r));
+            if (m.feats) sp_send(sp->fd, [b_target_feats contents], (size_t)m.nt * SP_FEAT * 4);
+            if (m.head && m.topk) {
+                sp_send(sp->fd, [b_topk_o_id contents], (size_t)m.nt * SP_TOPK * 4);
+                sp_send(sp->fd, [b_topk_o_v contents], (size_t)m.nt * SP_TOPK * 4);
+            }
+            if (m.head) sp_send(sp->fd, [b_argmax_nt contents], (size_t)m.nt * 4);
+            if (m.head && m.logits) sp_send(sp->fd, [b_logits_nt contents], (size_t)m.nt * SP_VOCAB * 4);
+        }
+    }
+
     /* Optional exact teacher-forced perplexity evaluation (Paper 1 Exp 1.4: WikiText-2 PPL via verify kernels!) */
     const char *eval_ppl_path = getenv("MLXASM_EVAL_PPL");
     if (eval_ppl_path && eval_ppl_path[0]) {
@@ -4895,6 +4976,7 @@ static int q4_engine_build_gen_block(
     int best_cp = -1;
     for (int i = 0; i < Q4_MAX_CKPTS; i++) {
         size_t L = ckpts[i].len;
+        if (sp) break; /* the other Mac has no copy of this state */
         if (L > cached_prefix && L < n_prompt && L <= live_len &&
             ckpts[i].tokens &&
             memcmp(ckpts[i].tokens, prompt_ids, L * sizeof(int32_t)) == 0 &&
@@ -4942,7 +5024,7 @@ static int q4_engine_build_gen_block(
     size_t idx = cached_prefix;
     while (idx < n_prompt) {
         size_t rem_p = n_prompt - idx;
-        if (no_tiled_pf || xc || hc_is_q4 || rem_p <= 16) {
+        if (no_tiled_pf || xc || sp || hc_is_q4 || rem_p <= 16) {
             /* Short tail (<= 16 tokens): use exact pure-FP32 verify path (0.000 KL!) */
             uint32_t chunk = (uint32_t)((rem_p > 8) ? 8 : rem_p);
             int is_last = (idx + chunk == n_prompt);
@@ -5475,6 +5557,7 @@ static int q4_engine_build_gen_block(
 
     /* 2. Lossless Speculative Decode Loop (Q8_0 + DFlash2 + Suffix Lookahead) */
     if (xc) xc_report(xc, "prompt");
+    if (sp) sp_report(sp, "prompt");
     double td0 = q4_now_sec();
     int n_gen = 0, rounds = 0, accepted_drafts = 0, total_drafts = 0;
     const int spec_diag = (getenv("MLXASM_SPEC_DIAG") != NULL && atoi(getenv("MLXASM_SPEC_DIAG")) != 0);
@@ -8018,9 +8101,11 @@ int q4_engine_generate(q4_engine_t *eng, const int32_t *prompt_ids, size_t n_pro
 {
     if (!eng || !eng->gen_block) return -1;
     pthread_mutex_lock(&eng->mu);
-    if (eng->use_xc) xc_set_active(&eng->xc, 1);
+    if (eng->use_sp) atomic_store(&eng->sp.active, 1);
+    if (eng->use_xc && !(eng->use_sp && eng->sp.far)) xc_set_active(&eng->xc, 1);
     int rc = eng->gen_block(prompt_ids, n_prompt, params, cb, user_ctx, out_stats);
     if (eng->use_xc) { xc_set_active(&eng->xc, 0); xc_report(&eng->xc, "answer"); }
+    if (eng->use_sp) { atomic_store(&eng->sp.active, 0); sp_report(&eng->sp, "answer"); }
     pthread_mutex_unlock(&eng->mu);
     return rc;
 }
