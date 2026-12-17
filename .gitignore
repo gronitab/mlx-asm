@@ -4,3 +4,5 @@ build/
 *.safetensors
 *.bin
 build-m1/
+/.mcp.json
+/opencode.json
