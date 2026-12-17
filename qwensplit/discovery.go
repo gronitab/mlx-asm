@@ -33,6 +33,8 @@ func (dnssd) lookup(name string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	c := exec.CommandContext(ctx, "/usr/bin/dns-sd", "-L", name, service, "local")
+	var stderr strings.Builder
+	c.Stderr = &stderr
 	out, err := c.StdoutPipe()
 	if err != nil {
 		return "", err
@@ -40,8 +42,13 @@ func (dnssd) lookup(name string) (string, error) {
 	if err := c.Start(); err != nil {
 		return "", err
 	}
-	defer func() { cancel(); _ = c.Wait() }()
-	return firstReached(bufio.NewScanner(out), name)
+	hp, err := firstReached(bufio.NewScanner(out), name)
+	timedOut := ctx.Err() != nil
+	cancel()
+	if werr := c.Wait(); err != nil && !timedOut { // dns-sd ended by itself: say why
+		err = fmt.Errorf("%v: dns-sd %v %s", err, werr, strings.TrimSpace(stderr.String()))
+	}
+	return hp, err
 }
 
 var reached = regexp.MustCompile(` can be reached at (\S+):(\d+)`)

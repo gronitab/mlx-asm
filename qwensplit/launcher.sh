@@ -25,8 +25,8 @@ exec env -i HOME="$DIR" TMPDIR="$DIR" PATH=/usr/bin:/bin QWEN_MINI="$QWEN_MINI" 
 (allow file-read* (subpath (param "DIR")) (subpath "/System") (subpath "/usr") (subpath "/bin") (subpath "/Library/Apple") (literal "/private/etc/ssl/openssl.cnf"))
 (allow file-write* (subpath (param "DIR")))
 (allow iokit-open)
-(allow mach-lookup (global-name "com.apple.MTLCompilerService") (global-name "com.apple.mDNSResponder"))
-(allow network-outbound (remote tcp "*:18111") (remote tcp "*:18112"))
+(allow mach-lookup (global-name "com.apple.MTLCompilerService"))
+(allow network-outbound (remote tcp "*:18111") (remote tcp "*:18112") (literal "/private/var/run/mDNSResponder"))
 (allow network-bind network-inbound (local tcp "localhost:18111"))
 ' /bin/sh -c '
 curl -fsSk --pinnedpubkey "sha256//$QWEN_PIN" "https://$QWEN_MINI/worker" -o worker.new

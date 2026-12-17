@@ -62,7 +62,7 @@ REF_PLAIN_OBJ := $(patsubst src/ref/%.c,$(BUILD)/ref_%.o,$(REF_PLAIN_SRC))
 KERNEL_OBJ := $(ASM_OBJ) $(BUILD)/cpu_dispatch.o $(REF_PLAIN_OBJ) $(REF_OPT_OBJ) $(METAL_OBJ)
 MODEL_OBJ := $(BUILD)/gguf.o $(BUILD)/tokenizer.o $(BUILD)/model.o $(METAL_MODEL_OBJ)
 
-.PHONY: all test bench bench-0.8b clean
+.PHONY: all test bench bench-0.8b clean mac-bench mac-mdns mac-tls mac-sandbox
 
 all: $(BUILD)/mlx-asm $(BUILD)/test_dot $(BUILD)/test_kernels $(BUILD)/bench_dot $(BUILD)/bench_0_8b
 
@@ -137,3 +137,20 @@ $(BUILD)/test_expert_cache: tests/test_expert_cache.m src/metal/expert_cache.h |
 
 test-experts: $(BUILD)/test_expert_cache
 	$(BUILD)/test_expert_cache
+
+# The manager on a real Mac (MLXASM-3), on test ports 18211-18213 and not those of the live service.
+# Each writes what macOS printed to mac-*.txt in this folder. None loads the model.
+GO ?= PATH="$$PATH:/opt/homebrew/bin:/usr/local/go/bin:/usr/local/bin" go
+MACNET = cd qwensplit && QWEN_MAC_NET=1 $(GO) test -count=1 -v
+
+mac-bench:
+	@set -o pipefail; cd qwensplit && $(GO) test -run '^$$' -bench RoundTrip -benchtime 3000x -count 3 . 2>&1 | tee ../mac-bench.txt
+
+mac-mdns:
+	@set -o pipefail; $(MACNET) -run '^TestBonjour' . 2>&1 | tee ../mac-mdns.txt
+
+mac-tls:
+	@set -o pipefail; $(MACNET) -run '^TestCurlChecksThePin$$' . 2>&1 | tee ../mac-tls-test.txt
+
+mac-sandbox:
+	@set -o pipefail; $(MACNET) -run '^TestSandboxAllowsWhatTheWorkerNeeds$$' . 2>&1 | tee ../mac-sandbox-test.txt

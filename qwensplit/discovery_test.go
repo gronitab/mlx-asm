@@ -7,17 +7,18 @@ import (
 	"testing"
 )
 
-// The form of dns-sd -L on macOS. It was written from that form in a Linux pod, and not captured:
-// replace it with a real capture from a Mac (MLXASM-3).
-const lookupOutput = `Lookup qwensplit-0a1b2c3d4e5f._qwensplit._tcp.local
-DATE: ---Thu 17 Dec 2026---
-23:40:01.123  ...STARTING...
-23:40:01.456  qwensplit-0a1b2c3d4e5f._qwensplit._tcp.local. can be reached at Serving-Mac.local.:18112 (interface 14)
+// dns-sd -L on the Mac mini, captured by make mac-mdns. Only the name of the Mac is changed.
+const lookupOutput = `Lookup qwensplit-mactest3109._qwensplit._tcp.local
+DATE: ---Fri 18 Dec 2026---
+ 0:44:44.159  ...STARTING...
+ 0:44:44.159  qwensplit-mactest3109._qwensplit._tcp.local. can be reached at Serving-Mac.local.:18212 (interface 16) Flags: 1
+ 0:44:44.159  qwensplit-mactest3109._qwensplit._tcp.local. can be reached at Serving-Mac.local.:18212 (interface 16) Flags: 1
+ 0:44:44.159  qwensplit-mactest3109._qwensplit._tcp.local. can be reached at Serving-Mac.local.:18212 (interface 16)
 `
 
 func TestBonjourAnswerIsRead(t *testing.T) {
 	got, err := firstReached(bufio.NewScanner(strings.NewReader(lookupOutput)), "x")
-	if err != nil || got != "Serving-Mac.local:18112" {
+	if err != nil || got != "Serving-Mac.local:18212" {
 		t.Errorf("%q %v", got, err)
 	}
 	if _, err := firstReached(bufio.NewScanner(strings.NewReader("Lookup x\n")), "x"); err == nil {

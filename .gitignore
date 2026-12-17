@@ -6,3 +6,4 @@ build/
 build-m1/
 /.mcp.json
 /opencode.json
+/mac-*.txt

@@ -110,22 +110,34 @@ Ctrl-C stops the other Mac. Everything is in `~/QwenShare`.
   name before each round, and uses the address from the launcher when Bonjour does not answer.
 - The shared key is gone. The pairing replaces it.
 
-The cost: `go test -run x -bench RoundTrip .` sends one engine step (128 KiB out, 4 KiB back) through both relays
-and TLS, and the same step over plain loopback TCP. In a Linux pod with 4 cores (AMD EPYC), the TLS path adds about
-0.35 ms to each round trip (0.1 ms plain, 0.45 ms with TLS). The network part is about 5 ms, so the step costs about
-7% more. This is an upper limit until it is measured on a Mac, which has AES in hardware too.
+The cost: `make mac-bench` sends one engine step (128 KiB out, 4 KiB back) through both relays and TLS, and the
+same step over plain loopback TCP. Both ends run on one Mac, so the number is the cost of both Macs together.
+
+| Where | Plain | Through TLS | Added to each round trip |
+|---|---|---|---|
+| M4 Pro (the Mac mini) | 0.045 ms | 0.15 ms | about 0.1 ms, 2% of the 5 ms network part |
+| Linux pod, 4 AMD EPYC cores | 0.1 ms | 0.45 ms | about 0.35 ms |
 
 ### The sandbox
 
 The launcher is the only part outside the sandbox, so it stays short enough to read. Everything it downloads
-runs inside: its own folder, the GPU, TCP to ports 18111 and 18112, `dns-sd` for Bonjour, and a listener on
-`localhost:18111` for the engine link. macOS filters by port and not by address, so those two ports are open to any
+runs inside: its own folder, the GPU, TCP to ports 18111 and 18112, `dns-sd` and the socket of mDNSResponder
+for Bonjour, and a listener on `localhost:18111` for the engine link. macOS filters by port and not by address, so those two ports are open to any
 host. TLS with the pin makes sure that only the serving Mac answers there.
 
 ### Tests
 
 - `cd qwensplit && go test .`: the negotiation, the download, the memory guard, the pairing, the pins, the engine
   link and Bonjour (with a fake). It runs on Linux too: only `mac_darwin.go` needs macOS.
+- On a Mac, with test ports 18211-18213 that the live service does not use. None loads the model. Each writes
+  what macOS printed to `mac-*.txt`.
+  - `make mac-bench`: the cost of TLS above.
+  - `make mac-mdns`: advertise and look up with `dns-sd`. The test fixture for `dns-sd -L` is a capture of it.
+  - `make mac-tls`: the curl of macOS gets the launcher and the program with the pin over TLS 1.3, and refuses
+    another key.
+  - `make mac-sandbox`: the launcher's sandbox, with the test ports. Inside it, Bonjour finds a Mac, its name
+    resolves, the engine link can listen on localhost, and a port that is not allowed stays closed. This test
+    found that `dns-sd` needs the socket `/private/var/run/mDNSResponder`, and not a mach name.
 - `LAN=<address> QWEN_DATA=<folder> qwensplit/rehearsal.sh`: both sides on one Mac. The answers must have the
   same checksum alone, shared, and alone again.
 - `qwensplit` runs on macOS only (`mac_darwin.go` uses `syscall.Sysctl`). On Linux, also check the macOS build with
