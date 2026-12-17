@@ -16,6 +16,11 @@
 
 ---
 
+> **This is a fork of [lintware/mlx-asm](https://github.com/lintware/mlx-asm), which did all the hard work.** It adds two
+> things for Qwen4-35B-A3B on Apple Silicon: the experts can stay on disk, and a second Mac can run the last layers over
+> the network. See [docs/two-macs.md](docs/two-macs.md). The original has no licence yet, and
+> [we have asked for one](https://github.com/lintware/mlx-asm/issues/7). Until then, this fork gives you no rights either.
+
 ## Abstract
 
 `mlx-asm` is a minimal, inspectable LLM inference engine built from scratch to test a concrete systems hypothesis: **how fast can a zero-dependency C11 + hand-written assembly + raw Metal 3 engine run real quantized transformers across heterogeneous CPUs and Apple Silicon GPUs?**
