@@ -88,12 +88,16 @@ struct MenuView: View {
             HStack {
                 Text("Memory limit")
                 Spacer()
-                Text(limit < 1 ? "Automatic (\(gib(model.status?.BudgetMiB ?? 0)) now)" : "\(Int(limit)) GB of \(total) GB")
+                Text(limit < 0.5 ? "Automatic (\(gib(model.status?.BudgetMiB ?? 0)) now)" : "\(Int(limit.rounded())) GB of \(total) GB")
                     .foregroundStyle(.secondary)
             }
             .font(.caption)
-            Slider(value: $limit, in: 0...Double(total), step: 1) { editing in
-                if !editing { model.setLimit(Int(limit)) }
+            // No step: with one tick for each GB, the ticks fill the whole track.
+            Slider(value: $limit, in: 0...Double(total)) { editing in
+                if !editing {
+                    limit = limit.rounded()
+                    model.setLimit(Int(limit))
+                }
             }
             .controlSize(.small)
         }
@@ -105,18 +109,18 @@ struct MenuView: View {
             Button("Copy helper command") { model.copyCommand() }.disabled(model.status?.Controller?.Command == nil)
         }
         if let h = model.status?.Controller?.Helper, let s = model.status?.Controller?.Share {
-            Text("Helper \(h.Chip), \(gib(h.TotalMiB)): layers \(s.Layer)-39").font(.caption)
+            Text("Helper: \(h.Chip), \(gib(h.TotalMiB)), runs layers \(s.Layer)-39").font(.caption)
         }
         if let pending = model.status?.Pending, !pending.isEmpty {
             Text("Pairing").font(.subheadline.bold())
             ForEach(pending) { p in
                 HStack {
                     VStack(alignment: .leading) {
-                        Text(p.Code).font(.system(.title3, design: .monospaced))
+                        Text(p.Code).font(.system(.title, design: .monospaced))
                         Text("\(p.From), \(p.MinutesLeft) min left").font(.caption).foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Button("Approve") { Task { await model.act(["approve", p.Code]) } }
+                    Button("Approve") { Task { await model.act(["approve", p.Code]) } }.buttonStyle(.borderedProminent)
                 }
             }
             Text("Approve only when the other Mac shows the same code.").font(.caption).foregroundStyle(.secondary)
@@ -125,7 +129,12 @@ struct MenuView: View {
             Text("Paired Macs").font(.subheadline.bold())
             ForEach(peers) { p in
                 HStack {
-                    Text(p.Note.isEmpty ? String(p.Pin.prefix(12)) : p.Note).font(.caption).lineLimit(1)
+                    VStack(alignment: .leading) {
+                        Text(p.From.isEmpty ? "A Mac" : p.From).font(.caption)
+                        if !p.Since.isEmpty {
+                            Text("Paired \(p.Since)").font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
                     Spacer()
                     Button("Forget") { Task { await model.act(["forget", p.Pin]) } }.controlSize(.small)
                 }

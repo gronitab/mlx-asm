@@ -158,6 +158,7 @@ final class AppModel {
     static func removeAlert(_ m: ModelOnDisk) -> NSAlert {
         let a = NSAlert()
         a.alertStyle = .warning
+        a.icon = NSImage(systemSymbolName: "externaldrive.badge.minus", accessibilityDescription: nil)
         a.messageText = "Remove \(m.Name)?"
         a.informativeText = "This deletes \(gigabytes(m.Bytes)) from this Mac. To use the model again, copy or download it again."
         let remove = a.addButton(withTitle: "Remove")

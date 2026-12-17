@@ -35,7 +35,8 @@ struct Pending: Decodable, Identifiable {
 
 struct Peer: Decodable, Identifiable {
     var Pin: String
-    var Note: String
+    var From: String
+    var Since: String
     var id: String { Pin }
 }
 

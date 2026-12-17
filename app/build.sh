@@ -36,7 +36,7 @@ fi
 cp "$RES/qwensplit" "$RES/dist/qwensplit"
 
 # The engine, built for every Apple chip, so that one copy serves both Macs.
-if [ "$(uname -s)" = Darwin ] && [ -z "${ENGINE:-}" ]; then
+if [ "$(uname -s)" = Darwin ] && [ -z "${ENGINE:-}" ] && [ "${NO_ENGINE:-}" != 1 ]; then
   MACOSX_DEPLOYMENT_TARGET=15.0 make -C "$ROOT" BUILD=build-m1 CPU=apple-m1 build-m1/mlx-asm
   ENGINE="$ROOT/build-m1/mlx-asm"
 fi

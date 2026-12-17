@@ -183,6 +183,9 @@ func TestBothMenusShowTheCode(t *testing.T) {
 	if len(st.Pending) != 1 || st.Pending[0].Code != st.Helper.PairCode {
 		t.Fatalf("the controller shows %+v and the helper shows %s", st.Pending, st.Helper.PairCode)
 	}
+	if from := st.Pending[0].From; from != "127.0.0.1" {
+		t.Errorf("the code comes from %q and not from the helper's address", from)
+	}
 	if code := command("", m.state, share, m.book, []string{"approve", st.Pending[0].Code}); code != 0 {
 		t.Fatalf("approve exits with %d", code)
 	}
@@ -195,7 +198,8 @@ func TestBothMenusShowTheCode(t *testing.T) {
 		t.Fatal("the helper does not see the approval")
 	}
 	st = readStatus(t.TempDir(), m.state, share)
-	if st.Helper.PairCode != "" || len(st.Pending) != 0 || len(st.Peers) != 1 || st.Peers[0].Pin != w.id.pin {
+	if st.Helper.PairCode != "" || len(st.Pending) != 0 || len(st.Peers) != 1 || st.Peers[0].Pin != w.id.pin ||
+		st.Peers[0].From != "127.0.0.1" || st.Peers[0].Since != time.Now().Format(time.DateOnly) {
 		t.Fatalf("after the approval: helper %+v, pending %+v, peers %+v", st.Helper, st.Pending, st.Peers)
 	}
 	if err := m.book.forget(w.id.pin); err != nil {

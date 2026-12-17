@@ -71,4 +71,15 @@ Do not publish a built app: the licence question is open.
 run go, the disk space of a sparse copy, the old `live.json` after a crash, the pairing code in both menus and
 the approval, `connect` with a wrong key, and the stop of the engines.
 
-The SwiftUI part has no tests. Look at the screens on a Mac.
+On a Mac (none loads the model, none uses the ports 18111-18113):
+
+- `make mac-app` builds the whole app, then checks it with `codesign --verify` and `file`. It writes `mac-app.txt`.
+- `make mac-screens` draws the menu into `screen-*.png`, light and dark: controller, helper, a new helper, off,
+  and the Remove confirmation. `QwenSplit --snapshot <folder>` draws the real menu view from fixed states, with
+  no menu bar and no `qwensplit`. Look at the pictures after each change to the menu.
+- `make mac-smoke` runs `qwensplit/smoke.sh`: a controller with a stand-in engine on the test ports 18211-18213.
+  It reads `qwensplit status` while the controller runs, stops it with SIGTERM, and checks that the lock, the
+  engine and `dns-sd` are gone.
+
+The ports move with `QWEN_TEST_ENGINE_PORT`, `QWEN_TEST_WEB_PORT` and `QWEN_TEST_CHAT_PORT`. That is for tests only:
+the launcher's sandbox allows only 18111 and 18112.

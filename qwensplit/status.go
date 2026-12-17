@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"sort"
@@ -42,7 +43,23 @@ type pending struct {
 	MinutesLeft int    // until the code cannot be approved
 }
 
-type peer struct{ Pin, Note string }
+// peer is a paired Mac. From and Since come from the note that pairFinish writes:
+// "<address:port> <date> <time>".
+type peer struct{ Pin, From, Since string }
+
+// noteParts reads that note: the host without the port, and the date.
+func noteParts(fields []string) (from, since string) {
+	if len(fields) > 0 {
+		from = fields[0]
+		if h, _, err := net.SplitHostPort(from); err == nil {
+			from = h
+		}
+	}
+	if len(fields) > 1 {
+		since = fields[1]
+	}
+	return
+}
 
 // macStatus is everything the app shows, for both folders of this Mac.
 type macStatus struct {
@@ -110,11 +127,7 @@ func (p *peers) waiting() []pending {
 			continue
 		}
 		b, _ := os.ReadFile(filepath.Join(p.dir, "pending", e.Name()))
-		f := strings.Fields(string(b)) // pin, address, date, time
-		from := ""
-		if len(f) > 1 {
-			from = f[1]
-		}
+		from, _ := noteParts(strings.Fields(string(b))[1:])
 		left := int(time.Until(i.ModTime().Add(pairWait)).Minutes()) + 1
 		out = append(out, pending{Code: e.Name(), From: from, MinutesLeft: left})
 	}
@@ -130,8 +143,9 @@ func (p *peers) list() []peer {
 	defer func() { _ = f.Close() }()
 	var out []peer
 	for s := bufio.NewScanner(f); s.Scan(); {
-		if pin, note, _ := strings.Cut(strings.TrimSpace(s.Text()), " "); pin != "" {
-			out = append(out, peer{Pin: pin, Note: note})
+		if f := strings.Fields(s.Text()); len(f) > 0 {
+			from, since := noteParts(f[1:])
+			out = append(out, peer{Pin: f[0], From: from, Since: since})
 		}
 	}
 	return out

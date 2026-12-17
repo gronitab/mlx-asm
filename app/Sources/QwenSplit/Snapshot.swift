@@ -21,8 +21,8 @@ enum Snapshot {
            "Share": {"Bits": 4, "Layer": 31, "MiniCacheMiB": 4000, "FarCacheMiB": 3000}, "Bits": 4,
            "Chat": "http://127.0.0.1:18113", "Command": "curl -fsSk --pinnedpubkey 'sha256//x' https://192.168.1.20:18112/launcher -o qwen-share.sh && sh qwen-share.sh",
            "Helper": {"Chip": "Apple M1 Pro", "MacOS": "15.5", "TotalMiB": 32768, "FreePct": 70}, "HelperAt": "192.168.1.30:50123"},
-         "Pending": [{"Code": "482913", "From": "192.168.1.31:50511", "MinutesLeft": 9}],
-         "Peers": [{"Pin": "cGluIG9mIHRoZSBNYWNCb29r", "Note": "192.168.1.30:50100 2026-12-17 21:04:11"}],
+         "Pending": [{"Code": "482913", "From": "192.168.1.31", "MinutesLeft": 9}],
+         "Peers": [{"Pin": "cGluIG9mIHRoZSBNYWNCb29r", "From": "192.168.1.30", "Since": "2026-12-17"}],
         \(models), "Launcher": false}
         """),
         ("helper", .helper, """
@@ -39,7 +39,7 @@ enum Snapshot {
          "Pending": [], "Peers": [], "Models": [], "Launcher": false}
         """),
         ("off", .off, """
-        {\(mac), "Pending": [], "Peers": [], \(models), "Launcher": false}
+        {\(mac), "Pending": [], "Peers": [], \(models.replacingOccurrences(of: "true", with: "false")), "Launcher": false}
         """),
     ]
 
