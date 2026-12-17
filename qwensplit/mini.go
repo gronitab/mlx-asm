@@ -2,11 +2,13 @@ package main
 
 import (
 	"archive/tar"
-	"crypto/subtle"
+	"crypto/tls"
 	_ "embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -45,17 +47,22 @@ type report struct {
 
 // mini serves the model: alone, or with the last layers on another Mac.
 type mini struct {
-	lan, token, dist, src, models, q4, state string
-	maxMiB                                   int // 0: as much as the free memory allows
-	bits                                     int
+	lan, dist, src, models, q4, state string
+	maxMiB                            int // 0: as much as the free memory allows
+	bits                              int
+	id                                *identity
+	book                              *peers
+	find                              finder
+	engineAt                          string // where this Mac's engine waits, on 127.0.0.1
 
-	mu       sync.Mutex
-	want     share  // what should run
-	agreed   share  // the last offer to the other Mac
-	partner  string // the worker that got that offer
-	lastSeen time.Time
-	stop     chan struct{} // closes to end the engine that runs now
-	ended    chan struct{} // closes when it has ended
+	mu         sync.Mutex
+	want       share  // what should run
+	agreed     share  // the last offer to the other Mac
+	partner    string // the worker that got that offer
+	partnerPin string // and the key of its Mac: only that Mac may reach the engine
+	lastSeen   time.Time
+	stop       chan struct{} // closes to end the engine that runs now
+	ended      chan struct{} // closes when it has ended
 }
 
 func (m *mini) budget() int {
@@ -94,7 +101,7 @@ func (m *mini) launch() {
 	e := engine{dir: m.src, bin: filepath.Join(m.src, "build", "mlx-asm"), models: m.models, q4: m.q4, bits: m.bits, cacheMiB: m.want.MiniCacheMiB,
 		args: []string{"--draft-n", "3", "--serve", "--host", "127.0.0.1", "--port", chatPort, "--ctx", ctxTokens}}
 	if m.want.Layer < layers {
-		e.env = []string{"MLXASM_SPLIT_LISTEN=" + m.lan + ":" + enginePort, "MLXASM_SPLIT_LAYER=" + itoa(m.want.Layer)}
+		e.env = []string{"MLXASM_SPLIT_LISTEN=" + m.engineAt, "MLXASM_SPLIT_LAYER=" + itoa(m.want.Layer)}
 	}
 	stop, ended, split := make(chan struct{}), make(chan struct{}), m.want.Layer < layers
 	m.stop, m.ended = stop, ended
@@ -205,7 +212,7 @@ func (m *mini) join(w http.ResponseWriter, r *http.Request) {
 		}
 		rep.Share = negotiate(m.bits, b, q.BudgetMiB)
 		rep.Plan, err = m.plan(rep.Share.Layer)
-		m.agreed, m.partner, m.want = rep.Share, q.ID, m.alone()
+		m.agreed, m.partner, m.partnerPin, m.want = rep.Share, q.ID, peerPin(r.TLS), m.alone()
 	})
 	if err != nil {
 		http.Error(w, err.Error(), 500)
@@ -274,6 +281,9 @@ func (m *mini) handler() http.Handler {
 	mux.HandleFunc("POST /ready", m.ready)
 	mux.HandleFunc("POST /report", m.report)
 	mux.HandleFunc("GET /bundle.tar", m.bundle)
+	mux.HandleFunc("GET /paired", func(http.ResponseWriter, *http.Request) {})
+	mux.HandleFunc("POST /pair/start", m.pairStart)
+	mux.HandleFunc("POST /pair/finish", m.pairFinish)
 	mux.HandleFunc("GET /worker", func(w http.ResponseWriter, r *http.Request) {
 		http.ServeFile(w, r, filepath.Join(m.dist, "qwensplit"))
 	})
@@ -281,19 +291,35 @@ func (m *mini) handler() http.Handler {
 		http.ServeFile(w, r, m.path(r.PathValue("file")))
 	})
 	mux.HandleFunc("GET /launcher", func(w http.ResponseWriter, r *http.Request) {
-		_, _ = fmt.Fprint(w, strings.NewReplacer("@MINI@", m.lan+":"+webPort, "@TOKEN@", m.token).Replace(launcher))
+		_, _ = fmt.Fprint(w, strings.NewReplacer("@MINI@", m.lan+":"+webPort, "@PIN@", m.id.pin, "@NAME@", macName(m.id.pin)).Replace(launcher))
 	})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-		if r.URL.Path == "/launcher" {
-			got = r.URL.Query().Get("key")
-		}
-		if subtle.ConstantTimeCompare([]byte(got), []byte(m.token)) != 1 {
-			http.Error(w, "no", http.StatusForbidden)
+		pin := peerPin(r.TLS)
+		switch {
+		case r.URL.Path == "/launcher" || r.URL.Path == "/worker": // what curl fetches; it holds no secret
+		case pin == "":
+			http.Error(w, "this Mac shows no key", http.StatusForbidden)
+			return
+		case strings.HasPrefix(r.URL.Path, "/pair/"):
+		case !m.book.paired(pin):
+			if r.URL.Path != "/paired" { // the question that a Mac asks while it waits
+				log.Printf("refused %s %s from %s: that Mac is not paired", r.Method, r.URL.Path, r.RemoteAddr)
+			}
+			http.Error(w, "this Mac is not paired with the serving Mac", http.StatusForbidden)
 			return
 		}
 		mux.ServeHTTP(w, r)
 	})
+}
+
+// partnerOnly lets only the Mac that joined last reach the engine.
+func (m *mini) partnerOnly(pin string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if pin == "" || pin != m.partnerPin || !m.book.paired(pin) {
+		return errors.New("that Mac is not the paired Mac that joined")
+	}
+	return nil
 }
 
 func (m *mini) run() error {
@@ -309,6 +335,21 @@ func (m *mini) run() error {
 			}
 		}
 	}()
-	log.Printf("waiting for another Mac on %s:%s; the model answers on 127.0.0.1:%s", m.lan, webPort, chatPort)
-	return http.ListenAndServe(m.lan+":"+webPort, m.handler())
+	engines, err := tls.Listen("tcp", m.lan+":"+enginePort, m.id.server(m.partnerOnly))
+	if err != nil {
+		return err
+	}
+	go relay(engines, func() (net.Conn, error) { return net.Dial("tcp", m.engineAt) })
+	web, err := tls.Listen("tcp", m.lan+":"+webPort, m.id.server(nil))
+	if err != nil {
+		return err
+	}
+	if stop, err := m.find.advertise(macName(m.id.pin), webPort); err != nil {
+		log.Printf("Bonjour: %v. The other Mac finds this one by its address only", err)
+	} else {
+		defer stop()
+	}
+	log.Printf("the model answers on 127.0.0.1:%s. To lend memory from another Mac, run this there:\n"+
+		"  curl -fsSk --pinnedpubkey 'sha256//%s' https://%s:%s/launcher -o qwen-share.sh && sh qwen-share.sh", chatPort, m.id.pin, m.lan, webPort)
+	return http.Serve(web, m.handler())
 }

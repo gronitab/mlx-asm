@@ -11,33 +11,25 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
-	"strings"
 )
 
 var itoa = strconv.Itoa
 
-// token returns the shared key, and makes it the first time.
-func token(dir string) (string, error) {
-	name := filepath.Join(dir, "key")
-	if b, err := os.ReadFile(name); err == nil {
-		return strings.TrimSpace(string(b)), nil
-	}
-	b := make([]byte, 16)
-	if _, err := rand.Read(b); err != nil {
-		return "", err
-	}
-	t := hex.EncodeToString(b)
-	return t, os.WriteFile(name, []byte(t+"\n"), 0o600)
-}
-
 func main() {
 	if len(os.Args) == 2 && os.Args[1] == "worker" {
-		host := os.Getenv("QWEN_MINI") // address:port
-		id := make([]byte, 8)
-		if _, err := rand.Read(id); err != nil {
+		run := make([]byte, 8)
+		if _, err := rand.Read(run); err != nil {
 			log.Fatal(err)
 		}
-		w := &worker{base: "http://" + host, host: strings.Split(host, ":")[0], token: os.Getenv("QWEN_KEY"), id: hex.EncodeToString(id), log: &tail{}}
+		if err := os.MkdirAll("state", 0o700); err != nil {
+			log.Fatal(err)
+		}
+		id, err := loadIdentity("state")
+		if err != nil {
+			log.Fatal(err)
+		}
+		w := newWorker(os.Getenv("QWEN_MINI"), os.Getenv("QWEN_PIN"), id, dnssd{})
+		w.run1 = hex.EncodeToString(run)
 		log.Fatal(w.run())
 	}
 	home, _ := os.UserHomeDir()
@@ -63,16 +55,29 @@ func main() {
 			*d.p = abs
 		}
 	}
-	if _, ok := precisions[m.bits]; m.lan == "" || !ok {
-		fmt.Fprintln(os.Stderr, "usage: qwensplit -lan <address> [-bits 4|8] | qwensplit worker")
+	m.book = &peers{dir: m.state}
+	if a := flag.Args(); len(a) == 2 && a[0] == "approve" {
+		who, err := m.book.approve(a[1])
+		if err != nil {
+			log.Fatal(err)
+		}
+		fmt.Printf("paired: %s\n", who)
+		return
+	}
+	if _, ok := precisions[m.bits]; m.lan == "" || !ok || flag.NArg() > 0 {
+		fmt.Fprintln(os.Stderr, "usage: qwensplit -lan <address> [-bits 4|8] | qwensplit [-state <folder>] approve <code> | qwensplit worker")
 		os.Exit(2)
 	}
 	if err := os.MkdirAll(m.state, 0o700); err != nil {
 		log.Fatal(err)
 	}
 	var err error
-	if m.token, err = token(m.state); err != nil {
+	if m.id, err = loadIdentity(m.state); err != nil {
 		log.Fatal(err)
 	}
+	if m.engineAt, err = freeLoopback(); err != nil {
+		log.Fatal(err)
+	}
+	m.find = dnssd{}
 	log.Fatal(m.run())
 }

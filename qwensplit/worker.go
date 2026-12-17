@@ -3,10 +3,12 @@ package main
 import (
 	"archive/tar"
 	"bytes"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -19,8 +21,34 @@ import (
 // worker is the far Mac: it offers its spare memory to the mini and runs the layers it gets.
 // The launcher starts it inside a sandbox, in its own folder.
 type worker struct {
-	base, host, token, id string
-	log                   *tail
+	host, port string // of the serving Mac's manager
+	pin        string // of the serving Mac
+	id         *identity
+	find       finder
+	run1       string // the id of this run of the worker
+	log        *tail
+	web        *http.Client
+}
+
+func newWorker(hostport, pin string, id *identity, find finder) *worker {
+	w := &worker{pin: pin, id: id, find: find, log: &tail{}}
+	w.web = &http.Client{Transport: &http.Transport{TLSClientConfig: id.client(pin)}}
+	w.host, w.port, _ = net.SplitHostPort(hostport)
+	return w
+}
+
+// locate asks Bonjour where the serving Mac is now. The address from the launcher stays when
+// Bonjour does not know.
+func (w *worker) locate() {
+	hp, err := w.find.lookup(macName(w.pin))
+	if err != nil {
+		log.Printf("%v; trying %s", err, w.host)
+		return
+	}
+	if h, p, err := net.SplitHostPort(hp); err == nil && (h != w.host || p != w.port) {
+		log.Printf("Bonjour finds the serving Mac at %s", hp)
+		w.host, w.port = h, p
+	}
 }
 
 // tail passes the log on to the screen and keeps it for the next report to the mini.
@@ -52,15 +80,14 @@ func (w *worker) do(method, path string, body, into any, hdr ...string) (*http.R
 		b, _ := json.Marshal(body)
 		rd = bytes.NewReader(b)
 	}
-	req, err := http.NewRequest(method, w.base+path, rd)
+	req, err := http.NewRequest(method, "https://"+net.JoinHostPort(w.host, w.port)+path, rd)
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Authorization", "Bearer "+w.token)
 	for i := 0; i+1 < len(hdr); i += 2 {
 		req.Header.Set(hdr[i], hdr[i+1])
 	}
-	res, err := http.DefaultClient.Do(req)
+	res, err := w.web.Do(req)
 	if err != nil || into == nil {
 		return res, err
 	}
@@ -168,7 +195,7 @@ func (w *worker) round(offerPct int) (why string, err error) {
 		b = min(b, most)
 	}
 	var j joinReply
-	if _, err := w.do("POST", "/join", joinRequest{Protocol: protocol, ID: w.id, Mac: me, BudgetMiB: b}, &j); err != nil {
+	if _, err := w.do("POST", "/join", joinRequest{Protocol: protocol, ID: w.run1, Mac: me, BudgetMiB: b}, &j); err != nil {
 		return "", err
 	}
 	if j.Share.Layer >= layers {
@@ -181,10 +208,18 @@ func (w *worker) round(offerPct int) (why string, err error) {
 	if _, err := w.do("POST", "/ready", j.Share, &struct{}{}); err != nil {
 		return "", err
 	}
+	ln, err := net.Listen("tcp", "127.0.0.1:"+enginePort) // the sandbox allows this one port
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = ln.Close() }()
+	go relay(ln, func() (net.Conn, error) {
+		return tls.Dial("tcp", net.JoinHostPort(w.host, enginePort), w.id.client(w.pin))
+	})
 	dir, _ := os.Getwd()
 	e := engine{dir: filepath.Join(dir, "engine"), bin: filepath.Join(dir, "engine", "mlx-asm"), models: filepath.Join(dir, "model"),
 		q4: filepath.Join(dir, "model", "q4a.bin"), bits: j.Share.Bits, cacheMiB: j.Share.FarCacheMiB,
-		env:  []string{"MLXASM_SPLIT_CONNECT=" + w.host + ":" + enginePort, "MLXASM_SPLIT_FIRST=" + itoa(j.Share.Layer), "MLXASM_NO_PLE_WARM=1", "MLXASM_CTX=" + ctxTokens},
+		env:  []string{"MLXASM_SPLIT_CONNECT=127.0.0.1:" + enginePort, "MLXASM_SPLIT_FIRST=" + itoa(j.Share.Layer), "MLXASM_NO_PLE_WARM=1", "MLXASM_CTX=" + ctxTokens},
 		args: []string{"--draft-n", "0", "-p", "x", "-n", "1"}}
 	c, err := e.start(w.log, w.log)
 	if err != nil {
@@ -195,19 +230,24 @@ func (w *worker) round(offerPct int) (why string, err error) {
 
 func (w *worker) run() error {
 	log.SetOutput(w.log)
+	w.locate()
+	if err := w.pair(); err != nil {
+		return err
+	}
 	if err := w.bundle(); err != nil {
 		return err
 	}
 	go func() { // the report is also the sign of life
 		for ; ; time.Sleep(3 * time.Second) {
 			if s := w.log.take(); true {
-				if res, err := w.do("POST", "/report", report{ID: w.id, Mac: thisMac(), Log: s}, nil); err == nil {
+				if res, err := w.do("POST", "/report", report{ID: w.run1, Mac: thisMac(), Log: s}, nil); err == nil {
 					_ = res.Body.Close()
 				}
 			}
 		}
 	}()
 	for offer := 100; ; {
+		w.locate()
 		why, err := w.round(offer)
 		switch {
 		case err != nil:

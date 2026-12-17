@@ -2,8 +2,6 @@ package main
 
 import (
 	"bytes"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,9 +14,10 @@ func TestDownloadIsExactAndResumes(t *testing.T) {
 	if err := os.WriteFile(src, model, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	m := &mini{token: "k", q4: src, models: t.TempDir()}
-	srv := httptest.NewServer(m.handler())
-	defer srv.Close()
+	m, srv := newMini(t)
+	m.q4, m.models = src, t.TempDir()
+	w := newHelper(t, m, srv)
+	pairNow(t, m, w.id.pin)
 	old, _ := os.Getwd()
 	if err := os.Chdir(t.TempDir()); err != nil {
 		t.Fatal(err)
@@ -28,7 +27,6 @@ func TestDownloadIsExactAndResumes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	w := &worker{base: srv.URL, token: "k", log: &tail{}}
 	j := joinReply{Version: "v1", Sizes: map[string]int64{"q4a.bin": int64(len(model))}, Plan: plan}
 	if err := w.download(j); err != nil {
 		t.Fatal(err)
@@ -50,29 +48,7 @@ func TestDownloadIsExactAndResumes(t *testing.T) {
 	}
 }
 
-func TestNoKeyNoAnswer(t *testing.T) {
-	m := &mini{token: "secret", lan: "10.0.0.1"}
-	for path, key := range map[string]string{"/launcher?key=wrong": "", "/worker": "wrong", "/model/q4a.bin": "", "/bundle.tar": "x"} {
-		r := httptest.NewRequest("GET", path, nil)
-		r.Header.Set("Authorization", "Bearer "+key)
-		w := httptest.NewRecorder()
-		m.handler().ServeHTTP(w, r)
-		if w.Code != http.StatusForbidden {
-			t.Errorf("%s: %d", path, w.Code)
-		}
-	}
-	w := httptest.NewRecorder()
-	m.handler().ServeHTTP(w, httptest.NewRequest("GET", "/launcher?key=secret", nil))
-	if b := w.Body.String(); w.Code != 200 || !strings.Contains(b, `QWEN_MINI="10.0.0.1:18112"`) || !strings.Contains(b, `QWEN_KEY="secret"`) || strings.Contains(b, "@") && strings.Contains(b, "@MINI@") {
-		t.Errorf("bad launcher: %d\n%s", w.Code, b)
-	}
-}
-
-func TestThisMacIsReadable(t *testing.T) {
-	me := thisMac()
-	if me.TotalMiB < 8000 || me.FreePct < 1 || me.FreePct > 100 || me.Chip == "" {
-		t.Errorf("%+v", me)
-	}
+func TestMemoryGuard(t *testing.T) {
 	if tight(50, 0) != "" || tight(12, 0) == "" || tight(50, 1300) == "" || tight(-1, 0) == "" {
 		t.Error("the memory guard is wrong")
 	}

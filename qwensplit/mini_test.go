@@ -1,6 +1,8 @@
 package main
 
 import (
+	"crypto/tls"
+	"crypto/x509"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -9,10 +11,13 @@ import (
 // Found in a rehearsal on 2026-12-17: a second worker, which had no share in the work, kept
 // reporting. The mini took that for a sign of life of the worker that was gone.
 func TestOnlyThePartnerCountsAsAlive(t *testing.T) {
-	m := &mini{token: "k", partner: "a1"}
+	m, _ := newMini(t)
+	m.partner = "a1"
+	helper := newIdentity(t)
+	pairNow(t, m, helper.pin)
 	say := func(id string) {
 		r := httptest.NewRequest("POST", "/report", strings.NewReader(`{"ID":"`+id+`","Log":""}`))
-		r.Header.Set("Authorization", "Bearer k")
+		r.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{helper.cert.Leaf}}
 		m.handler().ServeHTTP(httptest.NewRecorder(), r)
 	}
 	for _, id := range []string{"b2", ""} {

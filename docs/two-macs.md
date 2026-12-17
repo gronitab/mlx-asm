@@ -30,8 +30,8 @@ round trip on the network.
 
 `make BUILD=build-m1 CPU=apple-m1` builds a program that runs on every Apple chip.
 
-**The traffic between the two Macs is not encrypted, and the far Mac is not asked to prove who it is.** Use it only on
-a network that you trust.
+The engine itself does not encrypt and does not check the other Mac. The manager below does both for it.
+Without the manager, use the engine split only on a network that you trust.
 
 ## Tests
 
@@ -64,7 +64,7 @@ On the serving Mac, put the model in one folder (the default is `~/QwenSplit`):
 | `models/` | `Qwen4-35B-A3B-Q8_0-0000?-of-00003.gguf` and `dflash.gguf` |
 | `q4a.bin` | the 4-bit experts |
 | `dist/` | the programs for the other Mac: `qwensplit/build.sh` puts them here |
-| `state/` | the key and the plans, made at the first start |
+| `state/` | the key of this Mac, the paired Macs and the plans, made at the first start |
 
 Then:
 
@@ -75,25 +75,60 @@ Then:
 `-data`, `-engine`, `-dist`, `-models`, `-q4` and `-state` change the paths. `-bits 8` uses the 8-bit experts,
 and `-max-mib` limits the memory. The model answers on `http://127.0.0.1:18113` (chat page and OpenAI API).
 
-On the other Mac (Apple chip, macOS 15 or newer):
+At the start, the serving Mac prints the command for the other Mac (Apple chip, macOS 15 or newer):
 
-    curl -fsS "http://<serving Mac>:18112/launcher?key=<key>" -o qwen-share.sh
-    sh qwen-share.sh
+    curl -fsSk --pinnedpubkey 'sha256//<pin>' https://<serving Mac>:18112/launcher -o qwen-share.sh && sh qwen-share.sh
 
-The key is in `state/key`. Ctrl-C stops it. Everything is in `~/QwenShare`.
+The first time, both Macs show the same pairing code of six digits. If the codes are the same, approve on the
+serving Mac:
+
+    qwensplit -state <state folder> approve <code>
+
+Ctrl-C stops the other Mac. Everything is in `~/QwenShare`.
+
+### Pairing and encryption (MLXASM-3)
+
+- Each Mac makes an ECDSA P-256 key at the first start, in `state/identity.pem`. The pin of a Mac is the SHA-256
+  of its public key. ECDSA P-256 and not Ed25519, because the curl of macOS must check the key.
+- All traffic between the Macs is TLS 1.3: the manager (join, reports, programs, model download) and the engine
+  link. There is no CA. Each side checks the key of the other side.
+- The helping Mac knows the serving Mac by its pin. The pin is in the curl command, and the launcher carries it to
+  the program. curl checks the pin before it runs anything.
+- The serving Mac knows the helping Mac only after the owner approves it. The paired pins are in `state/peers`, one
+  on each line. Delete a line to forget a Mac. A Mac that is not paired gets only the launcher and the program,
+  which hold no secret, and the serving Mac logs each refusal.
+- The code works like Bluetooth numeric comparison. It comes from both pins and a random number of each Mac. The
+  serving Mac sends the hash of its number first, and shows it only after the other number came. So a Mac in the
+  middle cannot choose its keys to get the same code on both sides. Each try makes a code that the owner sees, at
+  most three wait at one time, and a code is good for ten minutes.
+- The engine still speaks plain TCP, and stays unchanged. The manager on each Mac carries it through TLS:
+  the far engine connects to `127.0.0.1:18111` on its own Mac, that manager connects with TLS to port 18111 of the
+  serving Mac, and that manager connects to its engine on a loopback port. Only the paired Mac that joined last
+  gets through. TLS inside the engine would need a TLS library in C, for the same result.
+- Bonjour: the serving Mac advertises `_qwensplit._tcp` with the macOS command `dns-sd`. Its name comes from its
+  pin, for example `qwensplit-0a1b2c3d4e5f`, so it stays when the address changes. The helping Mac looks up that
+  name before each round, and uses the address from the launcher when Bonjour does not answer.
+- The shared key is gone. The pairing replaces it.
+
+The cost: `go test -run x -bench RoundTrip .` sends one engine step (128 KiB out, 4 KiB back) through both relays
+and TLS, and the same step over plain loopback TCP. In a Linux pod with 4 cores (AMD EPYC), the TLS path adds about
+0.35 ms to each round trip (0.1 ms plain, 0.45 ms with TLS). The network part is about 5 ms, so the step costs about
+7% more. This is an upper limit until it is measured on a Mac, which has AES in hardware too.
 
 ### The sandbox
 
 The launcher is the only part outside the sandbox, so it stays short enough to read. Everything it downloads
-runs inside: its own folder, the GPU, and TCP to ports 18111 and 18112. macOS filters by port and not by
-address, so those two ports are open to any host.
+runs inside: its own folder, the GPU, TCP to ports 18111 and 18112, `dns-sd` for Bonjour, and a listener on
+`localhost:18111` for the engine link. macOS filters by port and not by address, so those two ports are open to any
+host. TLS with the pin makes sure that only the serving Mac answers there.
 
 ### Tests
 
-- `cd qwensplit && go test .`: the negotiation, the download, the key, the memory guard.
+- `cd qwensplit && go test .`: the negotiation, the download, the memory guard, the pairing, the pins, the engine
+  link and Bonjour (with a fake). It runs on Linux too: only `mac_darwin.go` needs macOS.
 - `LAN=<address> QWEN_DATA=<folder> qwensplit/rehearsal.sh`: both sides on one Mac. The answers must have the
   same checksum alone, shared, and alone again.
-- `qwensplit` builds for macOS only (`mac.go` uses `syscall.Sysctl`). On Linux, check it with
+- `qwensplit` runs on macOS only (`mac_darwin.go` uses `syscall.Sysctl`). On Linux, also check the macOS build with
   `GOOS=darwin GOARCH=arm64 go vet ./...` (MLXASM-2).
 - The rehearsal uses ports 18112 and 18113, like the live service that donald runs on the mini. Ask donald
   to pause the service first (MLXASM-2).
