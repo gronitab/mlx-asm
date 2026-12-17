@@ -92,6 +92,32 @@ typedef struct {
     gguf_file_t tok_gguf;
 } q4_model_files_t;
 
+/* The far side loads only its own layers: MLXASM_SPLIT_FIRST=<k>. With MLXASM_SPLIT_PLAN=1 the engine
+ * prints "<file> <offset> <bytes>" for all it would read, and stops. That list is what the other Mac downloads. */
+static int sp_first(void) { const char *e = sp_env("MLXASM_SPLIT_FIRST"); return e ? atoi(e) : 0; }
+static void sp_plan(const char *path, uint64_t off, uint64_t n)
+{
+    if (!sp_env("MLXASM_SPLIT_PLAN")) return;
+    const char *b = strrchr(path, '/');
+    printf("%s %llu %llu\n", b ? b + 1 : path, (unsigned long long)off, (unsigned long long)n);
+}
+static const char *sp_shard0; /* path of the first model file */
+static const char *sp_shard_name(int i)
+{
+    static char name[1024];
+    snprintf(name, sizeof(name), "%s", sp_shard0);
+    char *p = strstr(name, "-00001-of-");
+    if (p && i < 9) p[5] = (char)('1' + i);
+    return name;
+}
+static void sp_plan_ptr(const q4_model_files_t *mf, const void *ptr, uint64_t n)
+{
+    for (int i = 0; i < mf->n_shards; i++) {
+        const uint8_t *m = mf->shards[i].mmap_base, *q = ptr;
+        if (q >= m && q < m + mf->shards[i].mmap_size) { sp_plan(sp_shard_name(i), (uint64_t)(q - m), n); return; }
+    }
+}
+
 typedef struct { const uint8_t *p, *end; } q4_rd_t;
 static int qr_b(q4_rd_t *r, void *out, size_t n) {
     if ((size_t)(r->end - r->p) < n) return -1;
@@ -1167,6 +1193,7 @@ static int q4_engine_build_gen_block(
         fprintf(stderr, "qwen4: failed to parse draft model %s\n", draft_path);
         return -1;
     }
+    sp_plan(draft_path, 0, eng->df_mf.shards[0].data_offset);
     if (q4_init_metal_windows(dev, &eng->df_mf) != 0) return -1;
     q4_model_files_t *df_mf_p = &eng->df_mf;
     #define df_mf (*df_mf_p)
@@ -1834,6 +1861,9 @@ static int q4_engine_build_gen_block(
                 close(fd);
             }
         }
+        if (need_build && sp_first() > 0) { fprintf(stderr, "[SPLIT] %s is missing or damaged\n", cache_path); return -1; }
+        sp_plan(cache_path, 0, 16384);
+        for (int i = 0; i < eng->mf.n_shards; i++) sp_plan(sp_shard_name(i), 0, eng->mf.shards[i].data_offset);
         if (need_build) {
             fprintf(stderr, "[TARGET_Q4P] Building 16B-aligned Planar Q4P (BF16-HC) cache %.2f GB -> %s ...\n",
                     (double)total_file / (1024.0 * 1024.0 * 1024.0), cache_path);
@@ -1911,6 +1941,8 @@ static int q4_engine_build_gen_block(
                     for (int l = w * 10; l < (w + 1) * 10; l++) {
                         q4_layer_t *L = &ml[l];
                         #define BIND_Q4P(sl, ne) do { size_t _nb = (size_t)(ne) / 32 * 18; (sl).ggml_type = 22; \
+                            if (l < sp_first()) { off += _nb; break; } \
+                            sp_plan(cache_path, win_off[w] + off, _nb); \
                             if (!xc_mib()) { (sl).buf = wb; (sl).off = off; } \
                             else if ((size_t)(ne) == (size_t)256 * 512 * 2048) { (sl).shard = Q4_MAX_SHARDS - 1; (sl).file_off = win_off[w] + off; } \
                             else { memcpy((uint8_t *)[wb contents] + dense, (uint8_t *)tq4_mmap + win_off[w] + off, _nb); (sl).buf = wb; (sl).off = dense; dense += _nb; } \
@@ -1937,6 +1969,7 @@ static int q4_engine_build_gen_block(
                         out_weight.off = xc_mib() ? dense : off;
                         out_weight.ggml_type = 22;
                         if (xc_mib()) memcpy((uint8_t *)[wb contents] + dense, (uint8_t *)tq4_mmap + win_off[w] + off, lm_q4p_sz);
+                        sp_plan(cache_path, win_off[w] + off, lm_q4p_sz);
                         off += lm_q4p_sz;
                     }
                 }
@@ -1953,6 +1986,7 @@ static int q4_engine_build_gen_block(
                     const q4_tinfo_t *ti = q4_find(&eng->mf, tname);
                     if (!ti) return;
                     size_t nb = (size_t)ti->nbytes;
+                    sp_plan_ptr(&eng->mf, sl->cpu_ptr, nb);
                     soff = (soff + 63) & ~(size_t)63;
                     if (soff + nb <= small_cap) {
                         memcpy(sp + soff, sl->cpu_ptr, nb);
@@ -1964,6 +1998,7 @@ static int q4_engine_build_gen_block(
                 void (^pack_f16)(q4_slice_t *, size_t) = ^(q4_slice_t *sl, size_t n_elems) {
                     if (!sl->buf || !sl->cpu_ptr || sl->ggml_type != 0) return;
                     size_t nb = n_elems * 2;
+                    sp_plan_ptr(&eng->mf, sl->cpu_ptr, n_elems * 4);
                     soff = (soff + 63) & ~(size_t)63;
                     if (soff + nb <= small_cap) {
                         const float *src = (const float *)sl->cpu_ptr;
@@ -2009,7 +2044,7 @@ static int q4_engine_build_gen_block(
                         soff += nb;
                     }
                 };
-                pack_small(&tok_embd,    "token_embd.weight");
+                if (sp_first() == 0) pack_small(&tok_embd, "token_embd.weight");
                 pack_small(&out_hc_norm, "output_hc_norm.weight");
                 if (do_hc_q4) {
                     pack_hc_q4p(&out_hc_down, 256,  8192);
@@ -2021,14 +2056,17 @@ static int q4_engine_build_gen_block(
                     pack_small(&out_hc_down, "output_hc_down.weight");
                     pack_small(&out_hc_up,   "output_hc_up.weight");
                 }
+                if (sp_first() == 0) {      /* the far side has no embedding and no n-gram table */
                 pack_small(&ple_key,     "blk.1.ple_key.weight");
                 pack_small(&ple_val,     "blk.1.ple_value.weight");
                 pack_small(&ple_nk,      "blk.1.ple_norm_key.weight");
                 pack_small(&ple_nq,      "blk.1.ple_norm_query.weight");
                 pack_small(&ple_nc,      "blk.1.ple_norm_conv.weight");
                 pack_small(&ple_conv,    "blk.1.ple_conv1d.weight");
+                }
                 char tnm[96];
                 for (int l = 0; l < 40; l++) {
+                    if (l < sp_first()) continue;
                     q4_layer_t *L = &ml[l];
                     #define PK(f, fmt) do { snprintf(tnm, sizeof(tnm), fmt, l); pack_small(&L->f, tnm); } while(0)
                     PK(hc_attn_norm,       "blk.%d.hc_attn_norm.weight");
@@ -2071,6 +2109,7 @@ static int q4_engine_build_gen_block(
                     for (int w = 0; w < eng->mf.shards[s].n_windows; w++) eng->mf.shards[s].win_buf[w] = nil;
                     eng->mf.shards[s].n_windows = 0;
                 }
+                if (sp_env("MLXASM_SPLIT_PLAN")) { fflush(stdout); _exit(0); }
                 fprintf(stderr, "[TARGET_Q4] Ready: %.2f GB Q4_0 + %.2f GB exact BF16-HC/small (released 37.5 GB Q8_0 windows) in %.2fs (%s)\n",
                         (double)total_file / (1024.0*1024.0*1024.0), (double)soff / (1024.0*1024.0*1024.0),
                         q4_now_sec() - tq0, need_build ? "built+cached" : "zero-copy cache");
@@ -7901,6 +7940,7 @@ q4_engine_t *q4_engine_create(const char *shard0_path, const char *spec_shader_p
     if (max_ctx > 524288) max_ctx = 524288;
     eng->max_ctx = max_ctx;
 
+    sp_shard0 = shard0_path;
     if (gguf_open(&eng->mf.tok_gguf, shard0_path) != 0) { free(eng); return NULL; }
     ai_tokenizer_init(&eng->tok, &eng->mf.tok_gguf);
 

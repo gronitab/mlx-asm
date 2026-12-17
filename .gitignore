@@ -3,3 +3,4 @@ build/
 *.gguf
 *.safetensors
 *.bin
+build-m1/

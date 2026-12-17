@@ -12,6 +12,8 @@ LDFLAGS ?= -lm -lpthread
 BUILD := build
 PORTABLE ?= 0
 
+# CPU=apple-m1 builds for every Apple chip, for the other Mac
+CPU ?= native
 ifeq ($(PORTABLE),1)
   ARCH_DIR :=
   OPT_FLAGS := -O3 -std=c11 -ffast-math
@@ -23,11 +25,11 @@ else ifeq ($(UNAME_M),x86_64)
   ASM_FLAGS :=
 else ifeq ($(UNAME_M),arm64)
   ARCH_DIR := src/aarch64
-  OPT_FLAGS := -O3 -std=c11 -ffast-math -mcpu=native
+  OPT_FLAGS := -O3 -std=c11 -ffast-math -mcpu=$(CPU)
   ASM_FLAGS := -march=armv8.2-a+dotprod+fp16
 else ifeq ($(UNAME_M),aarch64)
   ARCH_DIR := src/aarch64
-  OPT_FLAGS := -O3 -std=c11 -ffast-math -mcpu=native
+  OPT_FLAGS := -O3 -std=c11 -ffast-math -mcpu=$(CPU)
   ASM_FLAGS := -march=armv8.2-a+dotprod+fp16
 else
   ARCH_DIR :=
