@@ -14,6 +14,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"syscall"
 )
 
@@ -155,8 +156,24 @@ func stopOnSignal() {
 		s := <-c
 		log.Printf("%v: stopping", s)
 		engines.stop()
+		stopMu.Lock()
+		for _, f := range stops {
+			f()
+		}
 		os.Exit(0)
 	}()
+}
+
+var (
+	stopMu sync.Mutex
+	stops  []func()
+)
+
+// atStop runs f when a stop signal ends this program.
+func atStop(f func()) {
+	stopMu.Lock()
+	defer stopMu.Unlock()
+	stops = append(stops, f)
 }
 
 // pickLAN is the address that other Macs reach this one at: a private IPv4 address first.

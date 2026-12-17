@@ -1,6 +1,17 @@
 import SwiftUI
 
 @main
+enum Main {
+    static func main() {
+        let a = CommandLine.arguments
+        if let i = a.firstIndex(of: "--snapshot"), i + 1 < a.count {
+            MainActor.assumeIsolated { Snapshot.run(into: URL(filePath: a[i + 1])) }
+            return
+        }
+        QwenSplitApp.main()
+    }
+}
+
 struct QwenSplitApp: App {
     @State private var model = AppModel()
 
@@ -17,7 +28,6 @@ struct QwenSplitApp: App {
 struct MenuView: View {
     @Bindable var model: AppModel
     @State private var pasted = ""
-    @State private var removing: ModelOnDisk?
     @State private var limit: Double = 0
 
     var body: some View {
@@ -49,13 +59,6 @@ struct MenuView: View {
         .padding(14)
         .frame(width: 340)
         .onAppear { limit = Double(model.limitGB) }
-        .alert("Remove \(removing?.Name ?? "")?", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
-               presenting: removing) { m in
-            Button("Remove \(gigabytes(m.Bytes))", role: .destructive) { Task { await model.act(["remove", m.id]) } }
-            Button("Cancel", role: .cancel) {}
-        } message: { _ in
-            Text("This deletes the files from this Mac. To use the model again, copy or download it again.")
-        }
     }
 
     private var header: some View {
@@ -176,7 +179,7 @@ struct MenuView: View {
                     if m.InUse {
                         Text("Loaded").font(.caption).foregroundStyle(.secondary)
                     } else {
-                        Button("Remove…") { removing = m }.controlSize(.small)
+                        Button("Remove…") { model.confirmRemove(m) }.controlSize(.small)
                     }
                 }
             }

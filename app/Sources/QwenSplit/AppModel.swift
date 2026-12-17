@@ -33,6 +33,7 @@ final class AppModel {
 
     private var process: Process?
     private var timer: Timer?
+    private var fixture = false // a picture for --snapshot: runs nothing
 
     init() {
         timer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
@@ -42,7 +43,14 @@ final class AppModel {
         Task { await refresh() }
     }
 
-    var running: Bool { process?.isRunning ?? false }
+    init(fixture s: MacStatus, role r: Role) {
+        fixture = true
+        status = s
+        role = r
+        limitGB = 0
+    }
+
+    var running: Bool { process?.isRunning ?? (fixture && role != .off) }
 
     var live: Live? {
         switch role {
@@ -72,6 +80,7 @@ final class AppModel {
 
     func start() {
         ended = nil
+        if fixture { return }
         let p = Process()
         var env = ProcessInfo.processInfo.environment
         switch role {
@@ -138,6 +147,25 @@ final class AppModel {
     }
 
     /// act runs a command that changes something, then reads the status again.
+    /// confirmRemove asks before a model goes. NSAlert, because a SwiftUI alert closes the menu bar window.
+    func confirmRemove(_ m: ModelOnDisk) {
+        NSApp.activate(ignoringOtherApps: true)
+        if Self.removeAlert(m).runModal() == .alertFirstButtonReturn {
+            Task { await act(["remove", m.id]) }
+        }
+    }
+
+    static func removeAlert(_ m: ModelOnDisk) -> NSAlert {
+        let a = NSAlert()
+        a.alertStyle = .warning
+        a.messageText = "Remove \(m.Name)?"
+        a.informativeText = "This deletes \(gigabytes(m.Bytes)) from this Mac. To use the model again, copy or download it again."
+        let remove = a.addButton(withTitle: "Remove")
+        remove.hasDestructiveAction = true
+        a.addButton(withTitle: "Cancel")
+        return a
+    }
+
     func act(_ args: [String]) async {
         let r = await qwensplit(args)
         problem = r.code == 0 ? nil : r.err.trimmingCharacters(in: .whitespacesAndNewlines)

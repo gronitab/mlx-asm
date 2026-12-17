@@ -18,12 +18,22 @@ import (
 	"time"
 )
 
-const (
-	enginePort = "18111" // engine to engine
-	webPort    = "18112" // worker to mini
-	chatPort   = "18113" // the model itself, only on the mini
-	ctxTokens  = "8192"
+// The ports. The launcher's sandbox allows the first two. Tests on a Mac move them with
+// QWEN_TEST_*_PORT, because a live service can hold these.
+var (
+	enginePort = testPort("QWEN_TEST_ENGINE_PORT", "18111") // engine to engine
+	webPort    = testPort("QWEN_TEST_WEB_PORT", "18112")    // worker to mini
+	chatPort   = testPort("QWEN_TEST_CHAT_PORT", "18113")   // the model itself, only on the mini
 )
+
+const ctxTokens = "8192"
+
+func testPort(env, def string) string {
+	if p := os.Getenv(env); p != "" {
+		return p
+	}
+	return def
+}
 
 //go:embed launcher.sh
 var launcher string
@@ -382,6 +392,7 @@ func (m *mini) run() error {
 		log.Printf("Bonjour: %v. The other Mac finds this one by its address only", err)
 	} else {
 		defer stop()
+		atStop(stop) // a stop signal skips the defer: dns-sd would advertise this Mac on and on
 	}
 	log.Printf("the model answers on 127.0.0.1:%s. To lend memory from another Mac, run this there:\n  %s", chatPort, m.command())
 	return http.Serve(web, m.handler())

@@ -62,7 +62,7 @@ REF_PLAIN_OBJ := $(patsubst src/ref/%.c,$(BUILD)/ref_%.o,$(REF_PLAIN_SRC))
 KERNEL_OBJ := $(ASM_OBJ) $(BUILD)/cpu_dispatch.o $(REF_PLAIN_OBJ) $(REF_OPT_OBJ) $(METAL_OBJ)
 MODEL_OBJ := $(BUILD)/gguf.o $(BUILD)/tokenizer.o $(BUILD)/model.o $(METAL_MODEL_OBJ)
 
-.PHONY: all test bench bench-0.8b clean mac-bench mac-mdns mac-tls mac-sandbox
+.PHONY: all test bench bench-0.8b clean mac-bench mac-mdns mac-tls mac-sandbox mac-app mac-screens mac-smoke
 
 all: $(BUILD)/mlx-asm $(BUILD)/test_dot $(BUILD)/test_kernels $(BUILD)/bench_dot $(BUILD)/bench_0_8b
 
@@ -154,3 +154,22 @@ mac-tls:
 
 mac-sandbox:
 	@set -o pipefail; $(MACNET) -run '^TestSandboxAllowsWhatTheWorkerNeeds$$' . 2>&1 | tee ../mac-sandbox-test.txt
+
+# The menu bar app (MLXASM-4, docs/app.md). mac-app builds it with the engine and checks the bundle.
+# mac-screens draws the menu from fixed states into screen-*.png. mac-smoke runs a controller with a
+# stand-in engine on the test ports. None loads the model.
+MACPATH = PATH="$$PATH:/opt/homebrew/bin:/usr/local/go/bin:/usr/local/bin"
+
+mac-app:
+	@set -o pipefail; ( $(MACPATH) OUT=build/app app/build.sh && \
+	  codesign --verify --deep --strict --verbose=2 build/app/QwenSplit.app && \
+	  file build/app/QwenSplit.app/Contents/MacOS/QwenSplit build/app/QwenSplit.app/Contents/Resources/qwensplit \
+	    build/app/QwenSplit.app/Contents/Resources/mlx-asm/build/mlx-asm && \
+	  find build/app/QwenSplit.app -type f | sort ) 2>&1 | tee mac-app.txt
+
+mac-screens:
+	@set -o pipefail; ( $(MACPATH) OUT=build/snap NO_ENGINE=1 app/build.sh && \
+	  rm -f screen-*.png && build/snap/QwenSplit.app/Contents/MacOS/QwenSplit --snapshot . ) 2>&1 | tee mac-screens.txt
+
+mac-smoke:
+	@set -o pipefail; $(MACPATH) qwensplit/smoke.sh 2>&1 | tee mac-smoke.txt

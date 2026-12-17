@@ -19,13 +19,6 @@ import (
 	"time"
 )
 
-func testPort(env, def string) string {
-	if p := os.Getenv(env); p != "" {
-		return p
-	}
-	return def
-}
-
 var (
 	testEnginePort = testPort("QWEN_TEST_ENGINE_PORT", "18211") // in place of 18111
 	testWebPort    = testPort("QWEN_TEST_WEB_PORT", "18212")    // in place of 18112
