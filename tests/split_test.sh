@@ -2,7 +2,7 @@
 # Two processes on this Mac as the two halves. usage: split_test.sh <layer> <draft> <prompt> [tokens]
 # Prints the checksum of the answer, the speed and the round trips. A guard stops both if memory gets tight.
 Q=${QWEN_DIR:?the folder with models/, q4a.bin and room for logs}; cd "${0:h}/.."
-export MLXASM_TARGET_Q4=1 MLXASM_Q4_CACHE=$Q/q4a.bin MLXASM_TEMP=${TEMP_:-0} MLXASM_SEED=7 MLXASM_NO_ADAPT_SKIP=1 MLXASM_CTX=2048 MLXASM_EXPERT_CACHE_MIB=${CACHE:-2560}
+export MLXASM_TARGET_Q4=$(( ${BITS:-4} == 4 )) MLXASM_Q4_CACHE=$Q/q4a.bin MLXASM_TEMP=${TEMP_:-0} MLXASM_SEED=7 MLXASM_NO_ADAPT_SKIP=1 MLXASM_CTX=2048 MLXASM_EXPERT_CACHE_MIB=${CACHE:-2560}
 run() { exec nice -n 5 ./build/mlx-asm ${M:-$Q/models}/Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf --backend metal --draft ${M:-$Q/models}/dflash.gguf --draft-n $1 -p "$2" -n $3 }
 if [[ $1 != 0 ]]; then
   (F=$Q; M=$Q/models; [[ -n $FAR ]] && { F=$FAR; M=$FAR; export MLXASM_SPLIT_FIRST=$1 MLXASM_Q4_CACHE=$FAR/q4a.bin MLXASM_NO_PLE_WARM=1 }; MLXASM_SPLIT_CONNECT=127.0.0.1:18111 run 0 x 4 > $Q/far.out 2>&1) & far=$!

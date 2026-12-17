@@ -95,6 +95,25 @@ typedef struct {
 /* The far side loads only its own layers: MLXASM_SPLIT_FIRST=<k>. With MLXASM_SPLIT_PLAN=1 the engine
  * prints "<file> <offset> <bytes>" for all it would read, and stops. That list is what the other Mac downloads. */
 static int sp_first(void) { const char *e = sp_env("MLXASM_SPLIT_FIRST"); return e ? atoi(e) : 0; }
+/* First layer that the near side does not run. It still needs the norm of that layer, which the engine
+ * fuses into the layer before it. */
+static int sp_end(void)
+{
+    const char *e = sp_env("MLXASM_SPLIT_LAYER");
+    return sp_env("MLXASM_SPLIT_LISTEN") ? (e ? atoi(e) : 20) : 40;
+}
+static int sp_mine(int l) { return l >= sp_first() && l < sp_end(); }
+/* Is this tensor of the big model only used on the other Mac? */
+static int sp_skips(const char *name)
+{
+    int l = -1;
+    if (sscanf(name, "blk.%d.", &l) == 1) {
+        if (l == sp_end() && l < 40 && strstr(name, ".hc_attn_norm.")) return 0;
+        return l < 40 ? !sp_mine(l) : (sp_first() > 0 || sp_end() < 40);
+    }
+    if (strncmp(name, "output", 6) == 0) return sp_end() < 40;
+    return sp_first() > 0;                  /* embedding and n-gram table */
+}
 static void sp_plan(const char *path, uint64_t off, uint64_t n)
 {
     if (!sp_env("MLXASM_SPLIT_PLAN")) return;
@@ -272,6 +291,7 @@ static int q4_init_metal_windows(id<MTLDevice> dev, q4_model_files_t *mf)
             if (ti->shard_idx != s) continue;
             if (strcmp(ti->name, "per_layer_token_embd.weight") == 0) continue;
             if (xc_mib() && xc_is_expert(ti->name)) continue; /* read on demand instead */
+            if (mf->n_shards > 1 && sp_skips(ti->name)) continue; /* the draft model is one file */
             uint64_t a = sh->data_offset + ti->offset;
             uint64_t b = a + ti->nbytes;
             ranges[nr].a = a;
@@ -347,6 +367,7 @@ static q4_slice_t q4_bind(id<MTLDevice> dev, q4_model_files_t *mf, const char *n
     s.shard     = ti->shard_idx;
     s.file_off  = abs_start;
     if (xc_mib() && xc_is_expert(name)) return s; /* the cache binds its own buffers */
+    if (mf->n_shards > 1 && sp_skips(name)) return s;
 
     for (int w = 0; w < sh->n_windows; w++) {
         if (abs_start >= sh->win_start[w] && abs_end <= sh->win_start[w] + sh->win_len[w]) {
@@ -1941,7 +1962,7 @@ static int q4_engine_build_gen_block(
                     for (int l = w * 10; l < (w + 1) * 10; l++) {
                         q4_layer_t *L = &ml[l];
                         #define BIND_Q4P(sl, ne) do { size_t _nb = (size_t)(ne) / 32 * 18; (sl).ggml_type = 22; \
-                            if (l < sp_first()) { off += _nb; break; } \
+                            if (!sp_mine(l)) { off += _nb; break; } \
                             sp_plan(cache_path, win_off[w] + off, _nb); \
                             if (!xc_mib()) { (sl).buf = wb; (sl).off = off; } \
                             else if ((size_t)(ne) == (size_t)256 * 512 * 2048) { (sl).shard = Q4_MAX_SHARDS - 1; (sl).file_off = win_off[w] + off; } \
@@ -1968,7 +1989,7 @@ static int q4_engine_build_gen_block(
                         out_weight.buf = wb;
                         out_weight.off = xc_mib() ? dense : off;
                         out_weight.ggml_type = 22;
-                        if (xc_mib()) memcpy((uint8_t *)[wb contents] + dense, (uint8_t *)tq4_mmap + win_off[w] + off, lm_q4p_sz);
+                        if (xc_mib() && sp_end() == 40) memcpy((uint8_t *)[wb contents] + dense, (uint8_t *)tq4_mmap + win_off[w] + off, lm_q4p_sz);
                         sp_plan(cache_path, win_off[w] + off, lm_q4p_sz);
                         off += lm_q4p_sz;
                     }
@@ -2066,7 +2087,7 @@ static int q4_engine_build_gen_block(
                 }
                 char tnm[96];
                 for (int l = 0; l < 40; l++) {
-                    if (l < sp_first()) continue;
+                    if (l < sp_first() || l > sp_end()) continue;
                     q4_layer_t *L = &ml[l];
                     #define PK(f, fmt) do { snprintf(tnm, sizeof(tnm), fmt, l); pack_small(&L->f, tnm); } while(0)
                     PK(hc_attn_norm,       "blk.%d.hc_attn_norm.weight");
@@ -2362,12 +2383,24 @@ static int q4_engine_build_gen_block(
     /* 100% Bit-Exact 16B-Aligned Planar Q8P for Dense Q8_0 target weights (0.0 quantization error!
        Keeps ALL BF16 HC tensors 100% native BF16; saves original Q8_0 slices in pf_layers for prefill!) */
     id<MTLBuffer> b_q8p_dense = nil;
+    if (sp_env("MLXASM_SPLIT_PLAN") && !use_target_q4) {
+        for (int i = 0; i < eng->mf.n_shards; i++) sp_plan(sp_shard_name(i), 0, eng->mf.shards[i].data_offset);
+        for (size_t i = 0; i < eng->mf.n_tensors; i++) {
+            const q4_tinfo_t *ti = &eng->mf.tensors[i];
+            if (!sp_skips(ti->name) && strcmp(ti->name, "per_layer_token_embd.weight") != 0)
+                sp_plan(sp_shard_name(ti->shard_idx), eng->mf.shards[ti->shard_idx].data_offset + ti->offset, ti->nbytes);
+        }
+        fflush(stdout);
+        _exit(0);
+    }
     const int use_q8p_dense = (!use_target_q4 && !q8p_full_ready && !dec_f32 && getenv("MLXASM_NO_Q8P_DENSE") == NULL);
     if (use_q8p_dense) {
         double t80 = q4_now_sec();
         pf_layers = calloc(40, sizeof(q4_layer_t));
         for (int i = 0; i < 40; i++) pf_layers[i] = eng->layers[i];
         size_t q8p_cap = (size_t)2150 * 1024 * 1024; /* ~2.08 GB exact dense Q8P */
+        int n_mine = sp_end() - sp_first();
+        if (n_mine < 40) q8p_cap = ((size_t)n_mine * 40 + (sp_end() == 40 ? 560 : 8)) * 1024 * 1024;
         b_q8p_dense = q4_alloc(dev, q8p_cap);
         uint8_t *qp = (uint8_t *)[b_q8p_dense contents];
         __block size_t qoff = 0;
