@@ -17,9 +17,10 @@
 #include "../kernels.h"
 #include "../qwen4.h"
 #include "../tokenizer.h"
+#include "expert_cache.h"
 
 #define Q4_MAX_SHARDS 8
-#define Q4_MAX_WINDOWS 64
+#define Q4_MAX_WINDOWS 256
 #define Q4_MAX_SEQ 2048
 
 static double q4_now_sec(void)
@@ -49,6 +50,8 @@ typedef struct {
     NSUInteger off;
     uint32_t ggml_type;
     const uint8_t *cpu_ptr;
+    int shard;          /* where the tensor lives on disk, for the expert cache */
+    uint64_t file_off;
 } q4_slice_t;
 
 typedef struct {
@@ -241,6 +244,7 @@ static int q4_init_metal_windows(id<MTLDevice> dev, q4_model_files_t *mf)
             const q4_tinfo_t *ti = &mf->tensors[i];
             if (ti->shard_idx != s) continue;
             if (strcmp(ti->name, "per_layer_token_embd.weight") == 0) continue;
+            if (xc_mib() && xc_is_expert(ti->name)) continue; /* read on demand instead */
             uint64_t a = sh->data_offset + ti->offset;
             uint64_t b = a + ti->nbytes;
             ranges[nr].a = a;
@@ -302,7 +306,7 @@ static int q4_init_metal_windows(id<MTLDevice> dev, q4_model_files_t *mf)
 static q4_slice_t q4_bind(id<MTLDevice> dev, q4_model_files_t *mf, const char *name)
 {
     (void)dev;
-    q4_slice_t s = { nil, 0, 0, NULL };
+    q4_slice_t s = { nil, 0, 0, NULL, 0, 0 };
     const q4_tinfo_t *ti = q4_find(mf, name);
     if (!ti) {
         fprintf(stderr, "qwen4: missing tensor %s\n", name);
@@ -313,6 +317,9 @@ static q4_slice_t q4_bind(id<MTLDevice> dev, q4_model_files_t *mf, const char *n
     uint64_t abs_end   = abs_start + ti->nbytes;
     s.ggml_type = ti->ggml_type;
     s.cpu_ptr   = (const uint8_t *)sh->mmap_base + abs_start;
+    s.shard     = ti->shard_idx;
+    s.file_off  = abs_start;
+    if (xc_mib() && xc_is_expert(name)) return s; /* the cache binds its own buffers */
 
     for (int w = 0; w < sh->n_windows; w++) {
         if (abs_start >= sh->win_start[w] && abs_end <= sh->win_start[w] + sh->win_len[w]) {
@@ -1074,6 +1081,9 @@ struct q4_engine {
     size_t           ple_warm_bytes;
     q4_gen_block_t   gen_block;
     void           (^cleanup_block)(void);
+    xc_t             xc;
+    int              use_xc;
+    int              xc_fd[Q4_MAX_SHARDS];
 };
 
 /* Background parallel NVMe -> RAM pre-warmer for the 11.52 GB Engram (PLE) table.
@@ -2333,6 +2343,21 @@ static int q4_engine_build_gen_block(
                 (double)qoff / (1024.0 * 1024.0 * 1024.0), q4_now_sec() - t80);
     }
 
+    /* Routed experts on disk, with the recently used ones in memory */
+    if (xc_mib()) {
+        if (use_target_q4 || q8p_full_ready || layers[0].ffn_gate_exps.ggml_type != 8) {
+            fprintf(stderr, "[EXPERTS] the disk cache supports only the plain Q8_0 target for now\n");
+            return -1;
+        }
+        for (int l = 0; l < 40; l++) {
+            const q4_slice_t *sl[3] = { &layers[l].ffn_gate_exps, &layers[l].ffn_up_exps, &layers[l].ffn_down_exps };
+            for (int k = 0; k < 3; k++) eng->xc.src[l][k] = (xc_src_t){ eng->xc_fd[sl[k]->shard], sl[k]->file_off };
+        }
+        if (xc_init(&eng->xc, dev, (size_t)512 * 2048 / 32 * 34, xc_mib(), b_moe_n_uniq, b_moe_u_exp) != 0) return -1;
+        eng->use_xc = 1;
+    }
+    xc_t *xc = eng->use_xc ? &eng->xc : NULL;
+
     const char *dump_layer_path = getenv("MLXASM_DUMP_LAYER_STATES");
     id<MTLBuffer> b_layer_dump = (dump_layer_path && dump_layer_path[0])
         ? q4_alloc(dev, (size_t)41 * 8192 * sizeof(float)) : nil;
@@ -2754,6 +2779,8 @@ static int q4_engine_build_gen_block(
             @autoreleasepool {
             cb = [queue commandBufferWithUnretainedReferences];
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:(use_serial_enc ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent)];
+
+            const uint32_t bell = xc ? xc_begin(xc) : 0;
 
             [enc setComputePipelineState:p_embed_nt];
             [enc setBuffer:b_tok_nt offset:0 atIndex:0];
@@ -3458,11 +3485,13 @@ static int q4_engine_build_gen_block(
                     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
                 }
 
+                if (xc) enc = xc_exchange(xc, bell, (uint32_t)l, cb, enc);
+
                 [enc setComputePipelineState:(L->ffn_gate_exps.ggml_type == 28 ? p_moe_gu_dedup_q8p
                                             : (L->ffn_gate_exps.ggml_type == 22 ? p_moe_gu_dedup_q4
                                             : (use_moe_gu_v2 ? p_moe_gu_dedup_v2 : p_moe_gu_dedup)))];
-                [enc setBuffer:L->ffn_gate_exps.buf offset:L->ffn_gate_exps.off atIndex:0];
-                [enc setBuffer:L->ffn_up_exps.buf offset:L->ffn_up_exps.off atIndex:1];
+                [enc setBuffer:(xc ? xc->buf[0] : L->ffn_gate_exps.buf) offset:(xc ? 0 : L->ffn_gate_exps.off) atIndex:0];
+                [enc setBuffer:(xc ? xc->buf[1] : L->ffn_up_exps.buf) offset:(xc ? 0 : L->ffn_up_exps.off) atIndex:1];
                 [enc setBuffer:L->ffn_gate_shexp.buf offset:L->ffn_gate_shexp.off atIndex:2];
                 [enc setBuffer:L->ffn_up_shexp.buf offset:L->ffn_up_shexp.off atIndex:3];
                 [enc setBuffer:b_cur_nt offset:0 atIndex:4];
@@ -3477,7 +3506,7 @@ static int q4_engine_build_gen_block(
                 [enc setComputePipelineState:(L->ffn_down_exps.ggml_type == 28 ? p_moe_down_par_q8p
                                             : (L->ffn_down_exps.ggml_type == 22 ? p_moe_down_par_q4
                                             : (use_moe_dn_regmma ? p_moe_down_par_rm : p_moe_down_par)))];
-                [enc setBuffer:L->ffn_down_exps.buf offset:L->ffn_down_exps.off atIndex:0];
+                [enc setBuffer:(xc ? xc->buf[2] : L->ffn_down_exps.buf) offset:(xc ? 0 : L->ffn_down_exps.off) atIndex:0];
                 [enc setBuffer:L->ffn_down_shexp.buf offset:L->ffn_down_shexp.off atIndex:1];
                 [enc setBuffer:b_moe_act_nt offset:0 atIndex:2];
                 [enc setBuffer:b_moe_n_uniq offset:0 atIndex:3];
@@ -4896,7 +4925,7 @@ static int q4_engine_build_gen_block(
     size_t idx = cached_prefix;
     while (idx < n_prompt) {
         size_t rem_p = n_prompt - idx;
-        if (no_tiled_pf || hc_is_q4 || rem_p <= 16) {
+        if (no_tiled_pf || xc || hc_is_q4 || rem_p <= 16) {
             /* Short tail (<= 16 tokens): use exact pure-FP32 verify path (0.000 KL!) */
             uint32_t chunk = (uint32_t)((rem_p > 8) ? 8 : rem_p);
             int is_last = (idx + chunk == n_prompt);
@@ -5428,6 +5457,7 @@ static int q4_engine_build_gen_block(
     save_checkpoint(n_prompt);
 
     /* 2. Lossless Speculative Decode Loop (Q8_0 + DFlash2 + Suffix Lookahead) */
+    if (xc) xc_report(xc, "prompt");
     double td0 = q4_now_sec();
     int n_gen = 0, rounds = 0, accepted_drafts = 0, total_drafts = 0;
     const int spec_diag = (getenv("MLXASM_SPEC_DIAG") != NULL && atoi(getenv("MLXASM_SPEC_DIAG")) != 0);
@@ -7794,6 +7824,12 @@ q4_engine_t *q4_engine_create(const char *shard0_path, const char *spec_shader_p
             fprintf(stderr, "qwen4: failed to parse shard %s\n", spath);
             q4_engine_destroy(eng); return NULL;
         }
+        if (xc_mib()) {
+            eng->xc_fd[s] = open(spath, O_RDONLY);
+            if (eng->xc_fd[s] < 0) { perror(spath); q4_engine_destroy(eng); return NULL; }
+            /* Keep evicted experts out of the file cache, so memory use stays at the size asked for */
+            if (!getenv("MLXASM_EXPERT_PAGE_CACHE")) fcntl(eng->xc_fd[s], F_NOCACHE, 1);
+        }
     }
 
     @autoreleasepool {
@@ -7916,6 +7952,8 @@ void q4_engine_destroy(q4_engine_t *eng)
     }
     if (eng->cleanup_block) { eng->cleanup_block(); eng->cleanup_block = nil; }
     eng->gen_block = nil;
+    xc_free(&eng->xc);
+    for (int s = 0; s < Q4_MAX_SHARDS; s++) if (eng->xc_fd[s] > 0) close(eng->xc_fd[s]);
     free(eng->hist);
     free(eng->live_toks);
     free(eng->df_layers);
@@ -7963,7 +8001,9 @@ int q4_engine_generate(q4_engine_t *eng, const int32_t *prompt_ids, size_t n_pro
 {
     if (!eng || !eng->gen_block) return -1;
     pthread_mutex_lock(&eng->mu);
+    if (eng->use_xc) xc_set_active(&eng->xc, 1);
     int rc = eng->gen_block(prompt_ids, n_prompt, params, cb, user_ctx, out_stats);
+    if (eng->use_xc) { xc_set_active(&eng->xc, 0); xc_report(&eng->xc, "answer"); }
     pthread_mutex_unlock(&eng->mu);
     return rc;
 }

@@ -87,7 +87,7 @@ $(BUILD)/metal_backend.o: src/metal/metal_backend.m src/kernels.h | $(BUILD)
 $(BUILD)/metal_model.o: src/metal/metal_model.m src/model.h src/kernels.h | $(BUILD)
 	$(CC) -O2 -fobjc-arc -DAI_HAS_METAL=1 -Isrc -c $< -o $@
 
-$(BUILD)/qwen4_metal.o: src/metal/qwen4_metal.m src/qwen4.h src/gguf.h src/kernels.h src/tokenizer.h | $(BUILD)
+$(BUILD)/qwen4_metal.o: src/metal/qwen4_metal.m src/metal/expert_cache.h src/qwen4.h src/gguf.h src/kernels.h src/tokenizer.h | $(BUILD)
 	$(CC) -O2 -fobjc-arc -DAI_HAS_METAL=1 -Isrc -c $< -o $@
 
 $(BUILD)/server.o: src/server.c src/qwen4.h src/web_ui.h | $(BUILD)
@@ -129,3 +129,9 @@ bench-0.8b: $(BUILD)/bench_0_8b
 
 clean:
 	rm -rf $(BUILD)
+
+$(BUILD)/test_expert_cache: tests/test_expert_cache.m src/metal/expert_cache.h | $(BUILD)
+	$(CC) -O2 -Wall -Wextra -fobjc-arc tests/test_expert_cache.m -framework Metal -framework Foundation -o $@
+
+test-experts: $(BUILD)/test_expert_cache
+	$(BUILD)/test_expert_cache
