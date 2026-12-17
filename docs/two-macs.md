@@ -93,3 +93,7 @@ address, so those two ports are open to any host.
 - `cd qwensplit && go test .`: the negotiation, the download, the key, the memory guard.
 - `LAN=<address> QWEN_DATA=<folder> qwensplit/rehearsal.sh`: both sides on one Mac. The answers must have the
   same checksum alone, shared, and alone again.
+- `qwensplit` builds for macOS only (`mac.go` uses `syscall.Sysctl`). On Linux, check it with
+  `GOOS=darwin GOARCH=arm64 go vet ./...` (MLXASM-2).
+- The rehearsal uses ports 18112 and 18113, like the live service that donald runs on the mini. Ask donald
+  to pause the service first (MLXASM-2).
