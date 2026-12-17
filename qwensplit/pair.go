@@ -188,6 +188,8 @@ func (w *worker) pair() error {
 			if !asked.IsZero() {
 				log.Printf("paired")
 			}
+			w.now.PairCode = ""
+			w.tell("paired", share{})
 			return nil
 		case res.StatusCode != http.StatusForbidden:
 			return fmt.Errorf("the serving Mac said %s", res.Status)
@@ -197,6 +199,8 @@ func (w *worker) pair() error {
 				return err
 			}
 			log.Printf("PAIRING CODE %s. Approve it on the serving Mac if it shows the same code.", code)
+			w.now.PairCode = code
+			w.tell("waits until the owner approves the code on the controller", share{})
 			asked = time.Now()
 		}
 	}

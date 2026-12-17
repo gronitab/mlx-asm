@@ -2,6 +2,7 @@ package main
 
 import (
 	"archive/tar"
+	"cmp"
 	"crypto/tls"
 	_ "embed"
 	"encoding/json"
@@ -60,6 +61,9 @@ type mini struct {
 	agreed     share  // the last offer to the other Mac
 	partner    string // the worker that got that offer
 	partnerPin string // and the key of its Mac: only that Mac may reach the engine
+	partnerMac mac
+	partnerAt  string
+	doing      string // for the app
 	lastSeen   time.Time
 	stop       chan struct{} // closes to end the engine that runs now
 	ended      chan struct{} // closes when it has ended
@@ -105,9 +109,15 @@ func (m *mini) launch() {
 	}
 	stop, ended, split := make(chan struct{}), make(chan struct{}), m.want.Layer < layers
 	m.stop, m.ended = stop, ended
+	m.doing = "the model runs alone"
+	if split {
+		m.doing = fmt.Sprintf("the model runs with layers %d-%d on the other Mac", m.want.Layer, layers-1)
+	}
+	defer m.publish()
 	if m.want.Layer == 0 {
 		close(ended)
 		why := "the mini has too little free memory for the model now"
+		m.doing = "too little free memory for the model now; it tries again in a minute"
 		log.Print(why)
 		go m.recover(stop, false, why)
 		return
@@ -134,6 +144,12 @@ func (m *mini) recover(old chan struct{}, split bool, why string) {
 	if why != "" || !split {
 		wait = 60 * time.Second
 	}
+	m.mu.Lock()
+	if m.stop == old && m.want.Layer > 0 {
+		m.doing = fmt.Sprintf("the engine ended (%s); it starts again in %v", cmp.Or(why, "by itself"), wait)
+		m.publish()
+	}
+	m.mu.Unlock()
 	time.Sleep(wait)
 	m.mu.Lock()
 	mine := m.stop == old
@@ -213,6 +229,7 @@ func (m *mini) join(w http.ResponseWriter, r *http.Request) {
 		rep.Share = negotiate(m.bits, b, q.BudgetMiB)
 		rep.Plan, err = m.plan(rep.Share.Layer)
 		m.agreed, m.partner, m.partnerPin, m.want = rep.Share, q.ID, peerPin(r.TLS), m.alone()
+		m.partnerMac, m.partnerAt = q.Mac, r.RemoteAddr
 	})
 	if err != nil {
 		http.Error(w, err.Error(), 500)
@@ -312,6 +329,23 @@ func (m *mini) handler() http.Handler {
 	})
 }
 
+// publish tells the app what runs. m.mu is held.
+func (m *mini) publish() {
+	if m.state == "" {
+		return
+	}
+	l := live{Role: "controller", Doing: m.doing, Share: m.want, Bits: m.bits, MaxMiB: m.maxMiB,
+		Chat: "http://127.0.0.1:" + chatPort, Command: m.command()}
+	if m.want.Layer > 0 && m.want.Layer < layers {
+		l.Helper, l.HelperAt = &m.partnerMac, m.partnerAt
+	}
+	publish(m.state, l)
+}
+
+func (m *mini) command() string {
+	return fmt.Sprintf("curl -fsSk --pinnedpubkey 'sha256//%s' https://%s:%s/launcher -o %s && sh %s", m.id.pin, m.lan, webPort, launcherName, launcherName)
+}
+
 // partnerOnly lets only the Mac that joined last reach the engine.
 func (m *mini) partnerOnly(pin string) error {
 	m.mu.Lock()
@@ -349,7 +383,6 @@ func (m *mini) run() error {
 	} else {
 		defer stop()
 	}
-	log.Printf("the model answers on 127.0.0.1:%s. To lend memory from another Mac, run this there:\n"+
-		"  curl -fsSk --pinnedpubkey 'sha256//%s' https://%s:%s/launcher -o qwen-share.sh && sh qwen-share.sh", chatPort, m.id.pin, m.lan, webPort)
+	log.Printf("the model answers on 127.0.0.1:%s. To lend memory from another Mac, run this there:\n  %s", chatPort, m.command())
 	return http.Serve(web, m.handler())
 }

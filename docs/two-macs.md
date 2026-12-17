@@ -57,6 +57,9 @@ can lend its spare memory.
 
 ### Use
 
+The menu bar app in `app/` does the steps below from a menu: the role, the memory limit, the pairing and
+the models on the disk. See [app.md](app.md) (MLXASM-4).
+
 On the serving Mac, put the model in one folder (the default is `~/QwenSplit`):
 
 | Path | What |

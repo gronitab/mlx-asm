@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -27,11 +28,28 @@ func (e engine) start(out, errw io.Writer) (*exec.Cmd, error) {
 	}
 	c := exec.Command(e.bin, args...)
 	c.Dir, c.Stdout, c.Stderr = e.dir, out, errw
+	// The engine inherits a shared lock on each model file it reads. The lock lives exactly as long
+	// as the engine, even when this program dies first, and removeModel refuses a locked file.
+	files, _ := filepath.Glob(filepath.Join(e.models, "*.gguf"))
+	if e.bits == 4 {
+		files = append(files, e.q4)
+	}
+	for _, name := range files {
+		if f, err := lockFile(name, syscall.LOCK_SH); err == nil {
+			c.ExtraFiles = append(c.ExtraFiles, f)
+		}
+	}
+	defer func() {
+		for _, f := range c.ExtraFiles {
+			_ = f.Close()
+		}
+	}()
 	c.Env = append(os.Environ(), append([]string{"MLXASM_TARGET_Q4=" + target, "MLXASM_Q4_CACHE=" + e.q4,
 		"MLXASM_EXPERT_CACHE_MIB=" + itoa(e.cacheMiB), "MLXASM_NO_ADAPT_SKIP=1"}, e.env...)...)
 	if err := c.Start(); err != nil {
 		return nil, err
 	}
+	engines.add(c)
 	_ = syscall.Setpriority(syscall.PRIO_PROCESS, c.Process.Pid, 5) // the owner's own work goes first
 	return c, nil
 }
@@ -40,7 +58,7 @@ func (e engine) start(out, errw io.Writer) (*exec.Cmd, error) {
 // It returns why it stopped the engine, or "" if the engine ended by itself.
 func watch(c *exec.Cmd, stop <-chan struct{}) string {
 	done := make(chan struct{})
-	go func() { _ = c.Wait(); close(done) }()
+	go func() { _ = c.Wait(); engines.remove(c); close(done) }()
 	end := func(why string) string {
 		_ = c.Process.Signal(syscall.SIGTERM)
 		select {
@@ -66,5 +84,51 @@ func watch(c *exec.Cmd, stop <-chan struct{}) string {
 				return end(why)
 			}
 		}
+	}
+}
+
+// lockFile opens a file and takes a flock on it, without waiting.
+func lockFile(name string, how int) (*os.File, error) {
+	f, err := os.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), how|syscall.LOCK_NB); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+// engines are the engines that run now, so that a stop signal can end them before this program ends.
+var engines = &running{cmds: map[*exec.Cmd]bool{}}
+
+type running struct {
+	mu   sync.Mutex
+	cmds map[*exec.Cmd]bool
+}
+
+func (r *running) add(c *exec.Cmd)    { r.mu.Lock(); r.cmds[c] = true; r.mu.Unlock() }
+func (r *running) remove(c *exec.Cmd) { r.mu.Lock(); delete(r.cmds, c); r.mu.Unlock() }
+
+// stop ends every engine, and waits at most five seconds for them.
+func (r *running) stop() {
+	r.mu.Lock()
+	for c := range r.cmds {
+		_ = c.Process.Signal(syscall.SIGTERM)
+	}
+	r.mu.Unlock()
+	for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(100 * time.Millisecond) {
+		r.mu.Lock()
+		n := len(r.cmds)
+		r.mu.Unlock()
+		if n == 0 {
+			return
+		}
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for c := range r.cmds {
+		_ = c.Process.Kill()
 	}
 }

@@ -28,6 +28,16 @@ type worker struct {
 	run1       string // the id of this run of the worker
 	log        *tail
 	web        *http.Client
+	state      string // where live.json goes for the app; "" writes nothing
+	now        live
+}
+
+// tell writes what this Mac does now, for the app.
+func (w *worker) tell(doing string, sh share) {
+	w.now.Role, w.now.Controller, w.now.Doing, w.now.Share = "helper", macName(w.pin), doing, sh
+	if w.state != "" {
+		publish(w.state, w.now)
+	}
 }
 
 func newWorker(hostport, pin string, id *identity, find finder) *worker {
@@ -147,6 +157,7 @@ func (w *worker) download(j joinReply) error {
 		return fmt.Errorf("the model part needs %.1f GB and leaves too little of the %.1f GB free disk", float64(total)/1e9, float64(free)/1e9)
 	}
 	log.Printf("downloading %.1f GB of the model from the mini", float64(total)/1e9)
+	w.tell(fmt.Sprintf("downloading %.1f GB of the model", float64(total)/1e9), j.Share)
 	var mu sync.Mutex
 	var first error
 	var got int64
@@ -168,6 +179,7 @@ func (w *worker) download(j joinReply) error {
 				got += p.Len
 				if d := got * 10 / total; d > before {
 					log.Printf("%d%%, %.0f MB/s", d*10, float64(got)/1e6/time.Since(start).Seconds())
+					w.tell(fmt.Sprintf("downloading the model: %d%% of %.1f GB", d*10, float64(total)/1e9), j.Share)
 				}
 				mu.Unlock()
 			}
@@ -225,11 +237,13 @@ func (w *worker) round(offerPct int) (why string, err error) {
 	if err != nil {
 		return "", err
 	}
+	w.tell(fmt.Sprintf("runs layers %d-%d for the controller", j.Share.Layer, layers-1), j.Share)
 	return watch(c, nil), nil
 }
 
 func (w *worker) run() error {
 	log.SetOutput(w.log)
+	w.tell("looking for the controller", share{})
 	w.locate()
 	if err := w.pair(); err != nil {
 		return err
@@ -252,13 +266,16 @@ func (w *worker) run() error {
 		switch {
 		case err != nil:
 			log.Printf("%v", err)
+			w.tell("waits a minute: "+err.Error(), share{})
 			time.Sleep(60 * time.Second)
 		case why != "":
 			offer = max(40, offer*3/4)
 			log.Printf("gave the memory back: %s. The next offer is %d%% of the spare memory", why, offer)
+			w.tell("gave the memory back: "+why, share{})
 			time.Sleep(60 * time.Second)
 		default:
 			log.Printf("the mini ended the work")
+			w.tell("the controller ended the work; this Mac offers again soon", share{})
 		}
 		time.Sleep(15 * time.Second)
 	}
