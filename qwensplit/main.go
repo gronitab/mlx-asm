@@ -129,7 +129,7 @@ func command(data, state, share string, book *peers, a []string) int {
 		err = book.forget(a[1])
 	case len(a) == 2 && a[0] == "remove":
 		var m modelOnDisk
-		if m, err = removeModel(data, share, a[1]); err == nil {
+		if m, err = removeModel(data, state, share, a[1]); err == nil {
 			fmt.Printf("removed %s: %.1f GB\n", m.Name, float64(m.Bytes)/1e9)
 		}
 	case len(a) == 2 && a[0] == "connect":

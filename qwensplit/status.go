@@ -183,7 +183,7 @@ func readStatus(data, state, share string) macStatus {
 	book := &peers{dir: state}
 	s := macStatus{Mac: me, BudgetMiB: budgetMiB(me.TotalMiB, me.FreePct),
 		Controller: readLive(state), Helper: readLive(filepath.Join(share, "state")),
-		Pending: book.waiting(), Peers: book.list(), Models: models(data, share)}
+		Pending: book.waiting(), Peers: book.list(), Models: models(data, state, share)}
 	if s.Pending == nil { // the app reads a list, never null
 		s.Pending = []pending{}
 	}

@@ -62,11 +62,11 @@ func find(ms []modelOnDisk, id string) *modelOnDisk {
 func TestALoadedModelStays(t *testing.T) {
 	data, share := modelFolders(t)
 	c := fakeEngineRun(t, data, 8) // the 8-bit run reads the base model, not the 4-bit experts
-	ms := models(data, share)
+	ms := models(data, filepath.Join(data, "state"), share)
 	if b := find(ms, "base"); b == nil || !b.InUse {
 		t.Fatalf("the running engine's model does not show as in use: %+v", ms)
 	}
-	if _, err := removeModel(data, share, "base"); err == nil {
+	if _, err := removeModel(data, filepath.Join(data, "state"), share, "base"); err == nil {
 		t.Fatal("a loaded model was removed")
 	}
 	if _, err := os.Stat(filepath.Join(data, "models", firstShard)); err != nil {
@@ -75,23 +75,45 @@ func TestALoadedModelStays(t *testing.T) {
 	if q := find(ms, "q4"); q == nil || q.InUse {
 		t.Fatalf("the 4-bit experts show as in use in an 8-bit run: %+v", q)
 	}
-	if _, err := removeModel(data, share, "q4"); err != nil {
+	if _, err := removeModel(data, filepath.Join(data, "state"), share, "q4"); err != nil {
 		t.Fatal(err)
 	}
-	if find(models(data, share), "q4") != nil {
+	if find(models(data, filepath.Join(data, "state"), share), "q4") != nil {
 		t.Error("the 4-bit experts are still listed after the removal")
 	}
 	_ = c.Process.Kill()
 	_ = c.Wait()
-	if _, err := removeModel(data, share, "base"); err != nil { // the lock ends with the engine
+	if _, err := removeModel(data, filepath.Join(data, "state"), share, "base"); err != nil { // the lock ends with the engine
 		t.Fatalf("the model cannot be removed after the engine ended: %v", err)
+	}
+}
+
+// While the controller runs, it serves its files to helpers, and the helper's download goes on.
+func TestARunningRoleKeepsItsModels(t *testing.T) {
+	data, share := modelFolders(t)
+	for _, c := range []struct{ state, id string }{{filepath.Join(data, "state"), "q4"}, {filepath.Join(share, "state"), "helper"}} {
+		writeFile(t, filepath.Join(share, "model", "ledger"), "v1\n")
+		if err := os.MkdirAll(c.state, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		lock, err := holdRunLock(c.state)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := removeModel(data, filepath.Join(data, "state"), share, c.id); err == nil {
+			t.Errorf("%s was removed while its qwensplit runs", c.id)
+		}
+		_ = lock.Close()
+		if _, err := removeModel(data, filepath.Join(data, "state"), share, c.id); err != nil {
+			t.Errorf("%s after the stop: %v", c.id, err)
+		}
 	}
 }
 
 func TestA4BitRunHoldsTheExperts(t *testing.T) {
 	data, share := modelFolders(t)
 	fakeEngineRun(t, data, 4)
-	if _, err := removeModel(data, share, "q4"); err == nil || !strings.Contains(err.Error(), "loaded") {
+	if _, err := removeModel(data, filepath.Join(data, "state"), share, "q4"); err == nil || !strings.Contains(err.Error(), "in use") {
 		t.Fatalf("the 4-bit experts of a 4-bit run were removed: %v", err)
 	}
 }
@@ -117,11 +139,11 @@ func TestTheHelperCopyCountsTheDiskItTakes(t *testing.T) {
 	if err := s.fetch(get, piece{File: firstShard, Off: 0, Len: 65536}, size); err != nil {
 		t.Fatal(err)
 	}
-	h := find(models(data, share), "helper")
+	h := find(models(data, filepath.Join(data, "state"), share), "helper")
 	if h == nil || h.Bytes < 65536 || h.Bytes > 16<<20 {
 		t.Fatalf("the helper copy shows %+v; it takes about 64 KiB of a 1 GiB file", h)
 	}
-	if _, err := removeModel(data, share, "helper"); err != nil {
+	if _, err := removeModel(data, filepath.Join(data, "state"), share, "helper"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(dir); !os.IsNotExist(err) {

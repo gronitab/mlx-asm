@@ -186,7 +186,7 @@ struct MenuView: View {
                     }
                     Spacer()
                     if m.InUse {
-                        Text("Loaded").font(.caption).foregroundStyle(.secondary)
+                        Text("In use").font(.caption).foregroundStyle(.secondary)
                     } else {
                         Button("Remove…") { model.confirmRemove(m) }.controlSize(.small)
                     }

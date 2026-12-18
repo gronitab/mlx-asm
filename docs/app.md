@@ -18,13 +18,15 @@ where the tests run on Linux too.
   of the controller, as `curl` does, and keeps the launcher in `~/QwenShare/qwen-share.sh`. The app starts that
   launcher, so the helper still runs in the sandbox, with the programs of the controller. While the helper waits
   for approval, its menu shows the pairing code. The two codes must be the same.
-- **Models on this Mac**: each model with the disk space it takes, and Remove with a confirmation. A model that
-  an engine has loaded shows Loaded and has no Remove. The list has the 8-bit model with the draft model,
+- **Models on this Mac**: each model with the disk space it takes, and Remove with a confirmation. A model in
+  use shows In use and has no Remove. A model is in use while an engine has it loaded, and while the role that
+  owns it runs: the controller serves its files to helpers, and a helper downloads into its part. The list has the 8-bit model with the draft model,
   the 4-bit experts (`q4a.bin`), and the part of the model that a helper downloaded. A helper's part is sparse,
   so the app shows the blocks on the disk and not the file sizes.
 - **Show log**: the output of `qwensplit` is in `~/Library/Logs/QwenSplit.log`.
 
-To remove the 4-bit experts from a Mac, open the menu, and click Remove next to "4-bit experts". Without the app:
+To remove the 4-bit experts from a Mac, set the role to Off, open the menu, and click Remove next to
+"4-bit experts". Without the app:
 
     qwensplit remove q4
 
@@ -37,7 +39,7 @@ One mechanism: the app runs `qwensplit` commands and reads their output. There i
 | `qwensplit status` | JSON: this Mac, the live state of the controller and of the helper, the pending codes, the paired Macs, the models |
 | `qwensplit approve <code>` | pair the Mac that shows this code |
 | `qwensplit forget <pin>` | unpair a Mac |
-| `qwensplit remove base\|q4\|helper` | delete a model, if no engine has it loaded |
+| `qwensplit remove base\|q4\|helper` | delete a model that is not in use |
 | `qwensplit connect '<command>'` | keep the launcher of the controller in the `-share` folder |
 
 `-data` (default `~/QwenSplit`) and `-share` (default `~/QwenShare`) name the two folders.
@@ -48,6 +50,7 @@ One mechanism: the app runs `qwensplit` commands and reads their output. There i
 - The engine inherits a shared `flock` on each model file that it reads: the 8-bit files always, and `q4a.bin`
   in a 4-bit run. The lock lives as long as the engine, also when `qwensplit` dies first. `remove` takes an
   exclusive lock on each file, and holds it while it deletes, so it cannot delete a file that an engine reads.
+  `remove` also refuses while the run lock of the role that owns the model is held.
 - `qwensplit` ends its engine on SIGTERM, SIGINT and SIGHUP before it exits. The app stops a role with SIGTERM.
 - Without `-lan`, the controller takes the first private IPv4 address of this Mac. Without `-bits`, it uses
   the 4-bit experts when `q4a.bin` is there, and the 8-bit experts when it is not.
@@ -68,7 +71,7 @@ Do not publish a built app: the licence question is open.
 ## Tests
 
 `cd qwensplit && go test .` covers the new commands too: a loaded model stays, the 4-bit experts of an 8-bit
-run go, the disk space of a sparse copy, the old `live.json` after a crash, the pairing code in both menus and
+run go, a running role keeps its models, the disk space of a sparse copy, the old `live.json` after a crash, the pairing code in both menus and
 the approval, `connect` with a wrong key, and the stop of the engines.
 
 On a Mac (none loads the model, none uses the ports 18111-18113):

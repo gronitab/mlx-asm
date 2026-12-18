@@ -31,7 +31,7 @@ enum Snapshot {
            "Share": {"Bits": 4, "Layer": 31, "MiniCacheMiB": 4000, "FarCacheMiB": 3000},
            "Controller": "qwensplit-0a1b2c3d4e5f", "PairCode": "482913"},
          "Pending": [], "Peers": [],
-         "Models": [{"ID": "helper", "Name": "The part of the model that this Mac lends memory for", "Bytes": 3921000000, "InUse": false}],
+         "Models": [{"ID": "helper", "Name": "Model part lent to the controller", "Bytes": 3921000000, "InUse": true}],
          "Launcher": true}
         """),
         ("helper-new", .helper, """

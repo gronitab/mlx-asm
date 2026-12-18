@@ -14,16 +14,17 @@ type modelOnDisk struct {
 	ID    string // what `qwensplit remove` takes
 	Name  string
 	Bytes int64 // on the disk: a helper's copy is sparse, so this is less than the file sizes
-	InUse bool  // an engine has it loaded now
+	InUse bool  // an engine has it loaded, or the qwensplit that serves or downloads it runs
 	files []string
 }
 
-// models lists what is on the disk of this Mac: the serving Mac's files in data, and the part
-// of the model that a helping Mac downloaded into share.
-func models(data, share string) []modelOnDisk {
+// models lists what is on the disk of this Mac: the serving Mac's files in data (state is its
+// state folder), and the part of the model that a helping Mac downloaded into share.
+func models(data, state, share string) []modelOnDisk {
 	var out []modelOnDisk
+	controller, helper := isRunning(state), isRunning(filepath.Join(share, "state"))
 	add := func(id, name string, files []string) {
-		m := modelOnDisk{ID: id, Name: name}
+		m := modelOnDisk{ID: id, Name: name, InUse: (id == "helper" && helper) || (id != "helper" && controller)}
 		for _, f := range files {
 			st, err := os.Stat(f)
 			if err != nil || !st.Mode().IsRegular() {
@@ -49,7 +50,7 @@ func models(data, share string) []modelOnDisk {
 		}
 		return nil
 	})
-	add("helper", "The part of the model that this Mac lends memory for", lent)
+	add("helper", "Model part lent to the controller", lent)
 	return out
 }
 
@@ -72,10 +73,13 @@ func inUse(name string) bool {
 
 // removeModel deletes one model. It refuses a model that an engine has loaded: it holds an
 // exclusive lock on every file while it deletes, so an engine cannot load one in between.
-func removeModel(data, share, id string) (modelOnDisk, error) {
-	for _, m := range models(data, share) {
+func removeModel(data, state, share, id string) (modelOnDisk, error) {
+	for _, m := range models(data, state, share) {
 		if m.ID != id {
 			continue
+		}
+		if m.InUse {
+			return m, fmt.Errorf("%s is in use now: set this Mac to Off first", m.Name)
 		}
 		var held []*os.File
 		defer func() {
@@ -86,7 +90,7 @@ func removeModel(data, share, id string) (modelOnDisk, error) {
 		for _, name := range m.files {
 			f, err := lockFile(name, syscall.LOCK_EX)
 			if errors.Is(err, syscall.EWOULDBLOCK) {
-				return m, fmt.Errorf("%s is loaded now: stop the model on this Mac first", m.Name)
+				return m, fmt.Errorf("%s is in use now: set this Mac to Off first", m.Name)
 			}
 			if err != nil {
 				return m, err
