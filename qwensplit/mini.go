@@ -356,6 +356,14 @@ func (m *mini) command() string {
 	return fmt.Sprintf("curl -fsSk --pinnedpubkey 'sha256//%s' https://%s:%s/launcher -o %s && sh %s", m.id.pin, m.lan, webPort, launcherName, launcherName)
 }
 
+// partnerLost says that the other Mac has a share and said nothing for 20 seconds.
+// Layer 0 is no engine at all: there is no partner to lose.
+func (m *mini) partnerLost() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.want.Layer > 0 && m.want.Layer < layers && time.Since(m.lastSeen) > 20*time.Second
+}
+
 // partnerOnly lets only the Mac that joined last reach the engine.
 func (m *mini) partnerOnly(pin string) error {
 	m.mu.Lock()
@@ -370,10 +378,7 @@ func (m *mini) run() error {
 	m.change(func() { m.want = m.alone() })
 	go func() { // a MacBook that sleeps or leaves says nothing
 		for range time.Tick(5 * time.Second) {
-			m.mu.Lock()
-			lost := m.want.Layer < layers && time.Since(m.lastSeen) > 20*time.Second
-			m.mu.Unlock()
-			if lost {
+			if m.partnerLost() {
 				log.Printf("the other Mac is silent: the mini goes on alone")
 				m.change(func() { m.want = m.alone() })
 			}

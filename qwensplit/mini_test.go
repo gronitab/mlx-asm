@@ -29,3 +29,18 @@ func TestOnlyThePartnerCountsAsAlive(t *testing.T) {
 		t.Error("the partner is not heard")
 	}
 }
+
+// Found by make mac-smoke on 2026-12-18: with too little memory for the model, the mini said every
+// five seconds that the other Mac was silent, and stopped and measured again each time.
+func TestNoEngineIsNoLostPartner(t *testing.T) {
+	m, _ := newMini(t)
+	for _, c := range []struct {
+		layer int
+		lost  bool
+	}{{0, false}, {layers, false}, {30, true}} {
+		m.want = share{Layer: c.layer}
+		if got := m.partnerLost(); got != c.lost {
+			t.Errorf("layer %d: lost is %v", c.layer, got)
+		}
+	}
+}
