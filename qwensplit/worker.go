@@ -33,6 +33,8 @@ type worker struct {
 	state      string // where live.json goes for the app; "" writes nothing
 	now        live
 	reached    atomic.Value // the IP that the last connection to the serving Mac went to
+	local      atomic.Value // and the IP of this Mac that it came from: the next helper reaches this Mac there
+	loop       string       // where this Mac's engine finds the link to the Mac before it
 }
 
 // tell writes what this Mac does now, for the app.
@@ -44,7 +46,7 @@ func (w *worker) tell(doing string, sh share) {
 }
 
 func newWorker(hostport, pin string, id *identity, find finder) *worker {
-	w := &worker{pin: pin, id: id, find: find, log: &tail{}}
+	w := &worker{pin: pin, id: id, find: find, log: &tail{}, loop: "127.0.0.1:" + enginePort}
 	d := &net.Dialer{Timeout: 10 * time.Second}
 	w.web = &http.Client{Transport: &http.Transport{TLSClientConfig: id.client(pin),
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -52,6 +54,9 @@ func newWorker(hostport, pin string, id *identity, find finder) *worker {
 			if err == nil {
 				if h, _, err := net.SplitHostPort(c.RemoteAddr().String()); err == nil {
 					w.reached.Store(h)
+				}
+				if h, _, err := net.SplitHostPort(c.LocalAddr().String()); err == nil {
+					w.local.Store(h)
 				}
 			}
 			return c, err
@@ -224,38 +229,93 @@ func (w *worker) round(offerPct int) (why string, err error) {
 		return "", err
 	}
 	if j.Share.Layer >= layers {
-		return "", fmt.Errorf("this Mac can spare %d MiB now, which is too little to help", b)
+		return "", fmt.Errorf("the controller needs no part of the %d MiB that this Mac can spare now", b)
 	}
-	log.Printf("%s, %d GB, %d%% free: this Mac takes layers %d-%d in %d-bit", me.Chip, me.TotalMiB/1024, me.FreePct, j.Share.Layer, layers-1, j.Share.Bits)
+	sh := j.Share
+	log.Printf("%s, %d GB, %d%% free: this Mac takes layers %d-%d in %d-bit", me.Chip, me.TotalMiB/1024, me.FreePct, sh.Layer, sh.End-1, sh.Bits)
 	if err := w.download(j); err != nil {
 		return "", err
 	}
-	if _, err := w.do("POST", "/ready", j.Share, &struct{}{}); err != nil {
-		return "", err
+	for asked := false; ; asked = true { // the chain starts when every Mac in it has its part
+		res, err := w.do("POST", "/ready", sh, nil)
+		if err != nil {
+			return "", err
+		}
+		_ = res.Body.Close()
+		if res.StatusCode == http.StatusOK {
+			break
+		}
+		if res.StatusCode != http.StatusAccepted {
+			log.Printf("the controller changed the plan (%s): this Mac joins again", res.Status)
+			return "", nil
+		}
+		if !asked {
+			log.Printf("waiting for the other helping Macs to get their parts")
+			w.tell("waits for the other helping Macs", sh)
+		}
+		time.Sleep(3 * time.Second)
 	}
-	ln, err := net.Listen("tcp", "127.0.0.1:"+enginePort) // the sandbox allows this one port
+	env, stop, err := w.links(sh)
 	if err != nil {
 		return "", err
 	}
-	defer func() { _ = ln.Close() }()
-	go relay(ln, func() (net.Conn, error) {
-		c, err := tls.DialWithDialer(&net.Dialer{Timeout: 10 * time.Second}, "tcp", w.engineAddr(), w.id.client(w.pin))
-		if err != nil {
-			log.Printf("engine link to %s: %v", w.engineAddr(), err)
-		}
-		return c, err
-	})
+	defer stop()
 	dir, _ := os.Getwd()
 	e := engine{dir: filepath.Join(dir, "engine"), bin: filepath.Join(dir, "engine", "mlx-asm"), models: filepath.Join(dir, "model"),
-		q4: filepath.Join(dir, "model", "q4a.bin"), bits: j.Share.Bits, cacheMiB: j.Share.FarCacheMiB,
-		env:  []string{"MLXASM_SPLIT_CONNECT=127.0.0.1:" + enginePort, "MLXASM_SPLIT_FIRST=" + itoa(j.Share.Layer), "MLXASM_NO_PLE_WARM=1", "MLXASM_CTX=" + ctxTokens},
+		q4: filepath.Join(dir, "model", "q4a.bin"), bits: sh.Bits, cacheMiB: sh.FarCacheMiB,
+		env:  append(env, "MLXASM_SPLIT_FIRST="+itoa(sh.Layer), "MLXASM_NO_PLE_WARM=1", "MLXASM_CTX="+ctxTokens),
 		args: []string{"--draft-n", "0", "-p", "x", "-n", "1"}}
 	c, err := e.start(w.log, w.log)
 	if err != nil {
 		return "", err
 	}
-	w.tell(fmt.Sprintf("runs layers %d-%d for the controller", j.Share.Layer, layers-1), j.Share)
+	w.tell(fmt.Sprintf("runs layers %d-%d for the controller", sh.Layer, sh.End-1), sh)
 	return watch(c, nil), nil
+}
+
+// links opens the engine links of this helper's part, and gives the engine's settings for them.
+//
+//	engine -> w.loop -> TLS -> the Mac before (the controller, or the helper at sh.Up)
+//	the Mac after -> TLS -> <this Mac's address>:18111 -> engine, in a chain of more than two Macs
+func (w *worker) links(sh share) (env []string, stop func(), err error) {
+	up, upPin := w.engineAddr(), w.pin
+	if sh.Up != "" {
+		up, upPin = net.JoinHostPort(sh.Up, enginePort), sh.UpPin
+	}
+	ln, err := net.Listen("tcp", w.loop) // the sandbox allows this one port on localhost
+	if err != nil {
+		return nil, nil, err
+	}
+	go relay(ln, func() (net.Conn, error) {
+		c, err := tls.DialWithDialer(&net.Dialer{Timeout: 10 * time.Second}, "tcp", up, w.id.client(upPin))
+		if err != nil {
+			log.Printf("engine link to %s: %v", up, err)
+		}
+		return c, err
+	})
+	env, stop = []string{"MLXASM_SPLIT_CONNECT=" + w.loop}, func() { _ = ln.Close() }
+	if sh.DownPin == "" {
+		return env, stop, nil
+	}
+	at, err := freeLoopback() // where the engine waits for the next Mac
+	me, _ := w.local.Load().(string)
+	var down net.Listener
+	if err == nil {
+		down, err = tls.Listen("tcp", net.JoinHostPort(me, enginePort), w.id.server(func(pin string) error {
+			if pin != sh.DownPin {
+				return fmt.Errorf("that Mac is not the one that runs layers %d-", sh.End)
+			}
+			return nil
+		}))
+	}
+	if err != nil {
+		stop()
+		return nil, nil, fmt.Errorf("the link for the next Mac: %v", err)
+	}
+	go relay(down, func() (net.Conn, error) { return net.Dial("tcp", at) })
+	closeUp := stop
+	return append(env, "MLXASM_SPLIT_LISTEN="+at, "MLXASM_SPLIT_LAYER="+itoa(sh.End)),
+		func() { closeUp(); _ = down.Close() }, nil
 }
 
 // engineAddr is where the engine link goes: the same IP as the manager's own connection. A Bonjour

@@ -13,7 +13,8 @@ where the tests run on Linux too.
   memory (it keeps 30% free). A change starts the role again with the new limit. The controller gets
   `-max-mib`, a helper gets `QWEN_MAX_MIB`.
 - **Controller**: Open chat (`http://127.0.0.1:18113`). Copy helper command copies the `curl` line for a helper.
-  A code that waits shows with Approve. The paired Macs show with Forget.
+  A code that waits shows with Approve. The paired Macs show with Forget. Each helper of the chain that runs
+  shows with its chip, its memory and its layers, in the order of the chain (MLXASM-6).
 - **Helper**: paste the command from the controller once, and click Connect. `qwensplit connect` checks the key
   of the controller, as `curl` does, and keeps the launcher in `~/QwenShare/qwen-share.sh`. The app starts that
   launcher, so the helper still runs in the sandbox, with the programs of the controller. While the helper waits

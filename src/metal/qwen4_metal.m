@@ -2947,7 +2947,7 @@ static int q4_engine_build_gen_block(
         };
 
     sp_t *sp = eng->use_sp ? &eng->sp : NULL;
-    const int sp_near = sp && !sp->far, sp_far = sp && sp->far;
+    const int sp_near = sp && !sp->far, sp_far = sp && sp->far, sp_mid = sp_far && sp->down >= 0;
     __block int far_first = 0;      /* far side: its first layer in this step */
     id<MTLCommandBuffer> (^encode_verify_nt)(uint32_t, uint32_t, int, int, int) =
         ^id<MTLCommandBuffer>(uint32_t pos0, uint32_t nt, int cur_ssm, int compute_logits, int capture_feats) {
@@ -2981,6 +2981,7 @@ static int q4_engine_build_gen_block(
 
             for (int l = 0; l < 40; l++) {
                 if (sp_far && l < far_first) continue;
+                if (sp_mid && l >= (int)sp->k) break; /* a Mac in the middle: the next Mac runs the rest */
                 if (sp_near && l >= (int)sp->k) {
                     if (l == (int)sp->k) {
                         sp_step_t m = {SP_MAGIC, sp->k, pos0, nt, (uint32_t)(compute_logits != 0), (uint32_t)(capture_feats != 0),
@@ -4935,12 +4936,7 @@ static int q4_engine_build_gen_block(
         uint32_t last_pos = 0, last_nt = 0;
         fprintf(stderr, "[SPLIT] ready for work\n");
         for (;;) @autoreleasepool {
-            sp_step_t m;
-            sp_recv(sp->fd, &m, sizeof(m));
-            errno = 0;
-            if (m.magic != SP_MAGIC || m.nt < 1 || m.nt > SP_MAX_NT || m.k < 2 || m.k > 39 || m.topk > SP_TOPK ||
-                (size_t)m.pos0 + m.nt >= max_ctx) sp_die("the other Mac asked for something impossible");
-            sp_recv(sp->fd, [b_res_hc_nt contents], (size_t)m.nt * SP_HC * 4);
+            sp_step_t m = sp_take(sp, max_ctx);
             uint64_t t0 = sp_now();
             id<MTLCommandBuffer> cbc = nil;
             if (m.pos0 == 0) {          /* a new conversation */
@@ -4961,22 +4957,14 @@ static int q4_engine_build_gen_block(
             far_first = (int)m.k;
             verify_gpu_topk = m.topk;
             if (xc) xc_set_active(xc, 1);
-            id<MTLCommandBuffer> cbs = encode_verify_nt(m.pos0, m.nt, ssm_cur, (int)m.head, m.feats ? 1 : 0);
+            id<MTLCommandBuffer> cbs = encode_verify_nt(m.pos0, m.nt, ssm_cur, sp_mid ? 0 : (int)m.head, m.feats ? 1 : 0);
             [cbs commit];
             [cbs waitUntilCompleted];
             if (xc) xc_set_active(xc, 0);
             if ([cbs status] != MTLCommandBufferStatusCompleted || (cbc && [cbc status] != MTLCommandBufferStatusCompleted))
                 sp_die("the GPU reported an error");
             last_pos = m.pos0; last_nt = m.nt;
-            sp_reply_t r = {SP_MAGIC, m.nt, sp_now() - t0};
-            sp_send(sp->fd, &r, sizeof(r));
-            if (m.feats) sp_send(sp->fd, [b_target_feats contents], (size_t)m.nt * SP_FEAT * 4);
-            if (m.head && m.topk) {
-                sp_send(sp->fd, [b_topk_o_id contents], (size_t)m.nt * SP_TOPK * 4);
-                sp_send(sp->fd, [b_topk_o_v contents], (size_t)m.nt * SP_TOPK * 4);
-            }
-            if (m.head) sp_send(sp->fd, [b_argmax_nt contents], (size_t)m.nt * 4);
-            if (m.head && m.logits) sp_send(sp->fd, [b_logits_nt contents], (size_t)m.nt * SP_VOCAB * 4);
+            sp_give(sp, &m, t0);
         }
     }
 

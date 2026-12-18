@@ -175,6 +175,17 @@ func TestSandboxAllowsWhatTheWorkerNeeds(t *testing.T) {
 	}
 }
 
+// lanIP is an IPv4 address of this Mac that is not loopback.
+func lanIP() string {
+	addrs, _ := net.InterfaceAddrs()
+	for _, a := range addrs {
+		if n, ok := a.(*net.IPNet); ok && n.IP.To4() != nil && !n.IP.IsLoopback() && !n.IP.IsLinkLocalUnicast() {
+			return n.IP.String()
+		}
+	}
+	return ""
+}
+
 // TestSandboxHelper runs inside the sandbox, started by the test above.
 func TestSandboxHelper(t *testing.T) {
 	name := os.Getenv("QWEN_SANDBOX_HELPER")
@@ -188,6 +199,18 @@ func TestSandboxHelper(t *testing.T) {
 		c, err := net.Dial("tcp", "127.0.0.1:"+testEnginePort)
 		if err != nil {
 			t.Errorf("the engine cannot reach the local link: %v", err)
+		} else {
+			_ = c.Close()
+		}
+		_ = ln.Close()
+	}
+	if ip := lanIP(); ip == "" { // a helper in the middle of a chain: the next Mac reaches it on its address
+		t.Error("this Mac has no address on the network")
+	} else if ln, err := net.Listen("tcp", net.JoinHostPort(ip, testEnginePort)); err != nil {
+		t.Errorf("the link for the next Mac cannot listen on %s: %v", ip, err)
+	} else {
+		if c, err := net.Dial("tcp", ln.Addr().String()); err != nil {
+			t.Errorf("the link for the next Mac cannot be reached: %v", err)
 		} else {
 			_ = c.Close()
 		}

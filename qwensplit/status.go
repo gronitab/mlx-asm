@@ -26,14 +26,21 @@ type live struct {
 	Share   share     // what runs now; Layer == layers is the controller alone
 	Bits    int       `json:",omitempty"`
 	// Only the controller
-	Chat     string `json:",omitempty"` // the chat page and the API
-	Command  string `json:",omitempty"` // what a helping Mac runs
-	MaxMiB   int    `json:",omitempty"`
-	Helper   *mac   `json:",omitempty"`
-	HelperAt string `json:",omitempty"`
+	Chat    string       `json:",omitempty"` // the chat page and the API
+	Command string       `json:",omitempty"` // what a helping Mac runs
+	MaxMiB  int          `json:",omitempty"`
+	Helpers []helperLive `json:",omitempty"` // in the order of the chain
+
 	// Only the helper
 	Controller string `json:",omitempty"` // its Bonjour name
 	PairCode   string `json:",omitempty"` // while the controller has not approved this Mac
+}
+
+// helperLive is one helper of the chain that runs: it runs layers Layer..End-1.
+type helperLive struct {
+	Mac        mac
+	At         string
+	Layer, End int
 }
 
 // pending is a code that waits for the owner's approval on the controller.

@@ -4,7 +4,9 @@
 # Stop it with Ctrl-C. Delete the folder ~/QwenShare to remove everything.
 #
 # Everything it downloads runs inside the sandbox below. The sandbox allows its own folder,
-# the GPU, and connections to the two ports of the mini's program. It cannot read your files.
+# the GPU, and connections to the two ports of the mini's program. In a chain of three Macs or more,
+# the next Mac connects to port 18111 here; TLS lets only the Mac that the mini names through.
+# It cannot read your files.
 set -eu
 DIR="$HOME/QwenShare"
 mkdir -p "$DIR"

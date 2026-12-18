@@ -62,7 +62,7 @@ REF_PLAIN_OBJ := $(patsubst src/ref/%.c,$(BUILD)/ref_%.o,$(REF_PLAIN_SRC))
 KERNEL_OBJ := $(ASM_OBJ) $(BUILD)/cpu_dispatch.o $(REF_PLAIN_OBJ) $(REF_OPT_OBJ) $(METAL_OBJ)
 MODEL_OBJ := $(BUILD)/gguf.o $(BUILD)/tokenizer.o $(BUILD)/model.o $(METAL_MODEL_OBJ)
 
-.PHONY: all test bench bench-0.8b clean mac-bench mac-mdns mac-tls mac-sandbox mac-app mac-app-zip mac-screens mac-smoke mac-rehearsal
+.PHONY: all test bench bench-0.8b clean mac-bench mac-mdns mac-tls mac-sandbox mac-chain mac-split-chain test-split-chain mac-app mac-app-zip mac-screens mac-smoke mac-rehearsal
 
 all: $(BUILD)/mlx-asm $(BUILD)/test_dot $(BUILD)/test_kernels $(BUILD)/bench_dot $(BUILD)/bench_0_8b
 
@@ -138,6 +138,13 @@ $(BUILD)/test_expert_cache: tests/test_expert_cache.m src/metal/expert_cache.h |
 test-experts: $(BUILD)/test_expert_cache
 	$(BUILD)/test_expert_cache
 
+# The chain of Macs in split.h, with a stand-in for the model: one process for each Mac (MLXASM-6).
+$(BUILD)/test_split_chain: tests/test_split_chain.m src/metal/split.h | $(BUILD)
+	$(CC) -O2 -Wall -Wextra -fobjc-arc tests/test_split_chain.m -framework Metal -framework Foundation -o $@
+
+test-split-chain: $(BUILD)/test_split_chain
+	$(BUILD)/test_split_chain
+
 # The manager on a real Mac (MLXASM-3), on test ports 18211-18213 and not those of the live service.
 # Each writes what macOS printed to mac-*.txt in this folder. None loads the model.
 GO ?= PATH="$$PATH:/opt/homebrew/bin:/usr/local/go/bin:/usr/local/bin" go
@@ -154,6 +161,10 @@ mac-tls:
 
 mac-sandbox:
 	@set -o pipefail; $(MACNET) -run '^TestSandboxAllowsWhatTheWorkerNeeds$$' . 2>&1 | tee ../mac-sandbox-test.txt
+
+# The engine builds, and the chain of split.h passes with the stand-in on ports 18241-18259. No model.
+mac-chain:
+	@set -o pipefail; ( $(MAKE) $(BUILD)/mlx-asm && $(MAKE) test-split-chain ) 2>&1 | tee mac-chain.txt
 
 # The menu bar app (MLXASM-4, docs/app.md). mac-app builds it with the engine and checks the bundle.
 # mac-screens draws the menu from fixed states into screen-*.png. mac-smoke runs a controller with a
@@ -186,6 +197,16 @@ mac-smoke:
 # model files> [LAN=<address>]. It needs ports 18111-18113 free, so a live service must pause first.
 mac-rehearsal:
 	@set -o pipefail; $(MACPATH) MODELS="$(MODELS)" LAN="$(LAN)" zsh qwensplit/mac-rehearsal.sh 2>&1 | tee mac-rehearsal.txt
+
+# Three engines on this Mac with the real model (MLXASM-6): the model alone, then layers 0-12, 13-26 and
+# 27-39 in three processes. The two checksums must be the same. make mac-split-chain QWEN_DIR=<folder with
+# models/ and q4a.bin>. It loads the model, and needs the ports 18111 and 18114 free.
+CHAIN_PROMPT ?= Name three uses for a mutex.
+mac-split-chain:
+	@set -o pipefail; ( $(MAKE) $(BUILD)/mlx-asm && \
+	  a=$$(QWEN_DIR="$(QWEN_DIR)" zsh tests/split_test.sh 0 3 "$(CHAIN_PROMPT)" 120 | tee /dev/stderr | grep -oE '[0-9a-f]{32}') && \
+	  b=$$(QWEN_DIR="$(QWEN_DIR)" MID=27 zsh tests/split_test.sh 13 3 "$(CHAIN_PROMPT)" 120 | tee /dev/stderr | grep -oE '[0-9a-f]{32}') && \
+	  echo "alone $$a, three processes $$b" && [ -n "$$a" ] && [ "$$a" = "$$b" ] ) 2>&1 | tee mac-split-chain.txt
 
 # The logs of the last rehearsal, for when it failed.
 mac-rehearsal-logs:

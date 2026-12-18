@@ -14,14 +14,21 @@ struct Share: Decodable {
     var Layer: Int
 }
 
+struct HelperLive: Decodable, Identifiable {
+    var Mac: MacInfo
+    var At: String
+    var Layer: Int
+    var End: Int
+    var id: Int { Layer }
+}
+
 struct Live: Decodable {
     var Role: String?
     var Doing: String
     var Share: Share?
     var Chat: String?
     var Command: String?
-    var Helper: MacInfo?
-    var HelperAt: String?
+    var Helpers: [HelperLive]? // in the order of the chain (MLXASM-6)
     var Controller: String?
     var PairCode: String?
 }

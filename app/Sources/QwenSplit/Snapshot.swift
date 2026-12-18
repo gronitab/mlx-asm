@@ -17,10 +17,11 @@ enum Snapshot {
     static let states: [(String, Role, String)] = [
         ("controller", .controller, """
         {\(mac),
-         "Controller": {"Role": "controller", "Doing": "the model runs with layers 31-39 on the other Mac",
-           "Share": {"Bits": 4, "Layer": 31, "MiniCacheMiB": 4000, "FarCacheMiB": 3000}, "Bits": 4,
+         "Controller": {"Role": "controller", "Doing": "the model runs with layers 22-39 on 2 other Macs",
+           "Share": {"Bits": 4, "Layer": 22, "MiniCacheMiB": 4000}, "Bits": 4,
            "Chat": "http://127.0.0.1:18113", "Command": "curl -fsSk --pinnedpubkey 'sha256//x' https://192.168.1.20:18112/launcher -o qwen-share.sh && sh qwen-share.sh",
-           "Helper": {"Chip": "Apple M1 Pro", "MacOS": "15.5", "TotalMiB": 32768, "FreePct": 70}, "HelperAt": "192.168.1.30:50123"},
+           "Helpers": [{"Mac": {"Chip": "Apple M1 Pro", "MacOS": "15.5", "TotalMiB": 32768, "FreePct": 70}, "At": "192.168.1.30", "Layer": 22, "End": 34},
+                       {"Mac": {"Chip": "Apple M2", "MacOS": "15.5", "TotalMiB": 16384, "FreePct": 66}, "At": "192.168.1.32", "Layer": 34, "End": 40}]},
          "Pending": [{"Code": "482913", "From": "192.168.1.31", "MinutesLeft": 9}],
          "Peers": [{"Pin": "cGluIG9mIHRoZSBNYWNCb29r", "From": "192.168.1.30", "Since": "2026-12-17"}],
         \(models), "Launcher": false}

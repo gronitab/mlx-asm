@@ -55,8 +55,8 @@ func newHelper(t testing.TB, m *mini, srv *httptest.Server) *worker {
 }
 
 // pairNow writes the pin into the list, as an approval does.
-func pairNow(t testing.TB, m *mini, pin string) {
-	if err := os.WriteFile(filepath.Join(m.state, "peers"), []byte(pin+" test\n"), 0o600); err != nil {
+func pairNow(t testing.TB, m *mini, pins ...string) {
+	if err := os.WriteFile(filepath.Join(m.state, "peers"), []byte(strings.Join(pins, " test\n")+" test\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 }

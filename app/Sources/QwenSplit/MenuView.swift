@@ -108,8 +108,8 @@ struct MenuView: View {
             Button("Open chat") { model.openChat() }.disabled(!model.running)
             Button("Copy helper command") { model.copyCommand() }.disabled(model.status?.Controller?.Command == nil)
         }
-        if let h = model.status?.Controller?.Helper, let s = model.status?.Controller?.Share {
-            Text("Helper: \(h.Chip), \(gib(h.TotalMiB)), runs layers \(s.Layer)-39").font(.caption)
+        ForEach(model.status?.Controller?.Helpers ?? []) { h in
+            Text("Helper: \(h.Mac.Chip), \(gib(h.Mac.TotalMiB)), runs layers \(h.Layer)-\(h.End - 1)").font(.caption)
         }
         if let pending = model.status?.Pending, !pending.isEmpty {
             Text("Pairing").font(.subheadline.bold())
