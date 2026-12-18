@@ -181,8 +181,8 @@ uses that: it listens on port 18111 of its own address for the next Mac, with no
     stand-in for the model, one process for each Mac, on ports 18241-18259. Chains of 2, 3 and 4 give the
     same features, top-k, argmax and logits as one process. When the first helper of three dies, the
     controller's engine and the last helper end with code 75.
-- `make mac-split-chain QWEN_DIR=<folder>` loads the model: alone, then in three processes on one Mac. The
-  checksums must be the same. It needs the ports 18111 and 18114, so a live service must pause first.
+- `make mac-split-chain MODELS=<folder>` loads the model: alone, then in three processes on one Mac. The
+  checksums must be the same. It links to the model files and writes only in its own folder. It needs the ports 18111 and 18114, so a live service must pause first.
 - A chain on three Macs needs three real Macs with the app: one controller and two helpers, each with too
   little memory for the model alone. Check that the answer stays the same (on Macs with the same chip), that
   both helpers show in the controller's menu, and that the controller goes on alone when one helper sleeps.

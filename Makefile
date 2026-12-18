@@ -199,14 +199,10 @@ mac-rehearsal:
 	@set -o pipefail; $(MACPATH) MODELS="$(MODELS)" LAN="$(LAN)" zsh qwensplit/mac-rehearsal.sh 2>&1 | tee mac-rehearsal.txt
 
 # Three engines on this Mac with the real model (MLXASM-6): the model alone, then layers 0-12, 13-26 and
-# 27-39 in three processes. The two checksums must be the same. make mac-split-chain QWEN_DIR=<folder with
-# models/ and q4a.bin>. It loads the model, and needs the ports 18111 and 18114 free.
-CHAIN_PROMPT ?= Name three uses for a mutex.
+# 27-39 in three processes. The two checksums must be the same. make mac-split-chain MODELS=<folder with
+# the model files>; nothing is written there. It loads the model, and needs the ports 18111 and 18114 free.
 mac-split-chain:
-	@set -o pipefail; ( $(MAKE) $(BUILD)/mlx-asm && \
-	  a=$$(QWEN_DIR="$(QWEN_DIR)" zsh tests/split_test.sh 0 3 "$(CHAIN_PROMPT)" 120 | tee /dev/stderr | grep -oE '[0-9a-f]{32}') && \
-	  b=$$(QWEN_DIR="$(QWEN_DIR)" MID=27 zsh tests/split_test.sh 13 3 "$(CHAIN_PROMPT)" 120 | tee /dev/stderr | grep -oE '[0-9a-f]{32}') && \
-	  echo "alone $$a, three processes $$b" && [ -n "$$a" ] && [ "$$a" = "$$b" ] ) 2>&1 | tee mac-split-chain.txt
+	@set -o pipefail; ( $(MAKE) $(BUILD)/mlx-asm && MODELS="$(MODELS)" zsh tests/mac-split-chain.sh ) 2>&1 | tee mac-split-chain.txt
 
 # The logs of the last rehearsal, for when it failed.
 mac-rehearsal-logs:
