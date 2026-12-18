@@ -29,5 +29,6 @@ pgrep -fl "$REH" && left=1
 pgrep -fl "dns-sd -R qwensplit-" && left=1
 if busy; then left=1; fi
 if (( left )); then echo "SOMETHING IS STILL RUNNING"; else echo "nothing from the rehearsal runs; ports 18111-18113 are free"; fi
-echo "--- the end of the logs"; tail -25 $REH/mini.log; tail -15 $REH/far.log
+echo "--- the logs are in mac-rehearsal-mini.txt and mac-rehearsal-far.txt"
+cp $REH/mini.log mac-rehearsal-mini.txt; cp $REH/far.log mac-rehearsal-far.txt
 exit $(( rc || left ))

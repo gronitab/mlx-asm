@@ -178,3 +178,7 @@ mac-smoke:
 # model files> [LAN=<address>]. It needs ports 18111-18113 free, so a live service must pause first.
 mac-rehearsal:
 	@set -o pipefail; $(MACPATH) MODELS="$(MODELS)" LAN="$(LAN)" zsh qwensplit/mac-rehearsal.sh 2>&1 | tee mac-rehearsal.txt
+
+# The logs of the last rehearsal, for when it failed.
+mac-rehearsal-logs:
+	@cp /Volumes/Projects/tmp/mlx-asm-rehearsal/mini.log mac-rehearsal-mini.txt; cp /Volumes/Projects/tmp/mlx-asm-rehearsal/far.log mac-rehearsal-far.txt
