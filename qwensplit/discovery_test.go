@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"errors"
+	"net"
 	"strings"
 	"testing"
 )
@@ -37,5 +38,24 @@ func TestTheHelperFollowsBonjour(t *testing.T) {
 	w.locate()
 	if w.host != "Serving-Mac.local" {
 		t.Error("a Bonjour failure loses the address")
+	}
+}
+
+// The engine link goes to the IP that the manager reached, and not to the name: the name of the
+// serving Mac can also resolve to 127.0.0.1, where the helper's own relay listens.
+func TestTheEngineLinkGoesWhereTheManagerWent(t *testing.T) {
+	m, srv := newMini(t)
+	_, port, _ := net.SplitHostPort(srv.Listener.Addr().String())
+	w := newWorker(net.JoinHostPort("localhost", port), m.id.pin, newIdentity(t), &fakeFinder{err: errors.New("no Bonjour here")})
+	if got := w.engineAddr(); got != net.JoinHostPort("localhost", enginePort) {
+		t.Fatalf("before any connection: %s", got)
+	}
+	res, err := w.do("GET", "/launcher", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = res.Body.Close()
+	if got := w.engineAddr(); got != net.JoinHostPort("127.0.0.1", enginePort) {
+		t.Errorf("the engine link goes to %s", got)
 	}
 }

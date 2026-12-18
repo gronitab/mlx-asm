@@ -3,6 +3,7 @@ package main
 import (
 	"archive/tar"
 	"bytes"
+	"context"
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -30,6 +32,7 @@ type worker struct {
 	web        *http.Client
 	state      string // where live.json goes for the app; "" writes nothing
 	now        live
+	reached    atomic.Value // the IP that the last connection to the serving Mac went to
 }
 
 // tell writes what this Mac does now, for the app.
@@ -42,7 +45,17 @@ func (w *worker) tell(doing string, sh share) {
 
 func newWorker(hostport, pin string, id *identity, find finder) *worker {
 	w := &worker{pin: pin, id: id, find: find, log: &tail{}}
-	w.web = &http.Client{Transport: &http.Transport{TLSClientConfig: id.client(pin)}}
+	d := &net.Dialer{Timeout: 10 * time.Second}
+	w.web = &http.Client{Transport: &http.Transport{TLSClientConfig: id.client(pin),
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			c, err := d.DialContext(ctx, network, addr)
+			if err == nil {
+				if h, _, err := net.SplitHostPort(c.RemoteAddr().String()); err == nil {
+					w.reached.Store(h)
+				}
+			}
+			return c, err
+		}}}
 	w.host, w.port, _ = net.SplitHostPort(hostport)
 	return w
 }
@@ -226,7 +239,11 @@ func (w *worker) round(offerPct int) (why string, err error) {
 	}
 	defer func() { _ = ln.Close() }()
 	go relay(ln, func() (net.Conn, error) {
-		return tls.Dial("tcp", net.JoinHostPort(w.host, enginePort), w.id.client(w.pin))
+		c, err := tls.DialWithDialer(&net.Dialer{Timeout: 10 * time.Second}, "tcp", w.engineAddr(), w.id.client(w.pin))
+		if err != nil {
+			log.Printf("engine link to %s: %v", w.engineAddr(), err)
+		}
+		return c, err
 	})
 	dir, _ := os.Getwd()
 	e := engine{dir: filepath.Join(dir, "engine"), bin: filepath.Join(dir, "engine", "mlx-asm"), models: filepath.Join(dir, "model"),
@@ -239,6 +256,17 @@ func (w *worker) round(offerPct int) (why string, err error) {
 	}
 	w.tell(fmt.Sprintf("runs layers %d-%d for the controller", j.Share.Layer, layers-1), j.Share)
 	return watch(c, nil), nil
+}
+
+// engineAddr is where the engine link goes: the same IP as the manager's own connection. A Bonjour
+// name can resolve to several addresses, and on one Mac to 127.0.0.1, where this worker's own relay
+// listens. The rehearsal of 2026-12-18 hung that way: the link went round in a circle, silently.
+func (w *worker) engineAddr() string {
+	h, _ := w.reached.Load().(string)
+	if h == "" {
+		h = w.host
+	}
+	return net.JoinHostPort(h, enginePort)
 }
 
 func (w *worker) run() error {
