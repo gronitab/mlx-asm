@@ -76,10 +76,14 @@ stranger never runs on our self-hosted runners. It uploads no artifact and makes
 
 | Part | Where it runs now |
 |---|---|
-| `go vet` (Linux and macOS), `go test`, the macOS build of `qwensplit` | CI, on the org's `light` Linux runners |
+| `go vet` (Linux and macOS), `go test`, the macOS build of `qwensplit` | CI, on the org's `light` Linux runners, once they serve this repository (below) |
 | The Swift app | a pod (`. /opt/ios-linux/env.sh`) or the Mac (`make mac-app`). The CI runners have no Darwin SDK |
 | The engine | the Mac only (`make mac-app`). It needs Metal, and no Mac runner serves this repository |
 | Developer ID signature and notarisation | not wired. See below |
+
+The org's runners do not take jobs from this repository yet. On 2026-12-18 a run waited 11 minutes while the
+`light` runner was idle. Most likely their runner group does not allow public repositories. An org admin must
+allow this repository in the group, and that also lets its `master` code reach the cluster network.
 
 What the fleet has for signing: the Mac holds a valid "Developer ID Application" identity of our team in its
 keychain. `grit codesign ensure` restores it from the agent-only host vault. `notarytool`
