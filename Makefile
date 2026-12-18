@@ -62,7 +62,7 @@ REF_PLAIN_OBJ := $(patsubst src/ref/%.c,$(BUILD)/ref_%.o,$(REF_PLAIN_SRC))
 KERNEL_OBJ := $(ASM_OBJ) $(BUILD)/cpu_dispatch.o $(REF_PLAIN_OBJ) $(REF_OPT_OBJ) $(METAL_OBJ)
 MODEL_OBJ := $(BUILD)/gguf.o $(BUILD)/tokenizer.o $(BUILD)/model.o $(METAL_MODEL_OBJ)
 
-.PHONY: all test bench bench-0.8b clean mac-bench mac-mdns mac-tls mac-sandbox mac-app mac-screens mac-smoke
+.PHONY: all test bench bench-0.8b clean mac-bench mac-mdns mac-tls mac-sandbox mac-app mac-screens mac-smoke mac-rehearsal
 
 all: $(BUILD)/mlx-asm $(BUILD)/test_dot $(BUILD)/test_kernels $(BUILD)/bench_dot $(BUILD)/bench_0_8b
 
@@ -173,3 +173,8 @@ mac-screens:
 
 mac-smoke:
 	@set -o pipefail; $(MACPATH) qwensplit/smoke.sh 2>&1 | tee mac-smoke.txt
+
+# rehearsal.sh with the real model, in its own data folder: make mac-rehearsal MODELS=<folder with the
+# model files> [LAN=<address>]. It needs ports 18111-18113 free, so a live service must pause first.
+mac-rehearsal:
+	@set -o pipefail; $(MACPATH) MODELS="$(MODELS)" LAN="$(LAN)" zsh qwensplit/mac-rehearsal.sh 2>&1 | tee mac-rehearsal.txt
