@@ -1,0 +1,43 @@
+# CI for the menu bar app (MLXASM-5). See docs/app.md, "CI, signing and the release gate".
+#
+# The repository is public. So there is no pull_request or pull_request_target trigger: code from a
+# stranger never runs on our self-hosted runners, and no job here reads a secret.
+# Only a push to master and a manual dispatch start it, and only people with write access can do either.
+name: CI
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  qwensplit:
+    # The org's light Linux runners. The app's Swift code and the engine need a Mac: see docs/app.md.
+    runs-on: [light, Linux, X64]
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: qwensplit
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: qwensplit/go.mod
+          cache-dependency-path: qwensplit/go.mod
+      - name: Vet (Linux and macOS)
+        run: |
+          go vet ./...
+          GOOS=darwin GOARCH=arm64 go vet ./...
+      - name: Test
+        run: go test -p 4 -parallel 4 ./...
+      - name: Build qwensplit for the app
+        run: GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -o /dev/null .

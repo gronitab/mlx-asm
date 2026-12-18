@@ -60,13 +60,46 @@ One mechanism: the app runs `qwensplit` commands and reads their output. There i
     app/build.sh
 
 On a Mac this builds the app, `qwensplit` and the engine (for any Apple chip) into `build/app/QwenSplit.app`, and
-signs it ad hoc. Signing for other Macs is MLXASM-5. `swift build` in `app/` checks the Swift code alone.
+signs it ad hoc. Signing for other Macs: see CI, signing and the release gate. `swift build` in `app/` checks the Swift code alone.
 
 In a Linux pod, `. /opt/ios-linux/env.sh` first. The script then compiles the Swift code with `swiftc` against
 the Darwin SDK, and `qwensplit` with `GOOS=darwin`. The engine needs a Mac: give one with
 `ENGINE=<mlx-asm built for apple-m1>`, or `NO_ENGINE=1` to check that the rest compiles.
 
-Do not publish a built app: the licence question is open.
+Do not publish a built app: the licence question is open (see below).
+
+## CI, signing and the release gate
+
+MLXASM-5. `.github/workflows/ci.yml` runs on a push to `master` and on a manual dispatch. The repository is
+public, so the workflow has no pull request trigger, reads no secret and has `contents: read` only. Code from a
+stranger never runs on our self-hosted runners. It uploads no artifact and makes no release.
+
+| Part | Where it runs now |
+|---|---|
+| `go vet` (Linux and macOS), `go test`, the macOS build of `qwensplit` | CI, on the org's `light` Linux runners |
+| The Swift app | a pod (`. /opt/ios-linux/env.sh`) or the Mac (`make mac-app`). The CI runners have no Darwin SDK |
+| The engine | the Mac only (`make mac-app`). It needs Metal, and no Mac runner serves this repository |
+| Developer ID signature and notarisation | not wired. See below |
+
+What the fleet has for signing: the Mac holds a valid "Developer ID Application" identity of our team in its
+keychain. `grit codesign ensure` restores it from the agent-only host vault. `notarytool`
+on the Mac can notarise with the team's App Store Connect API key, which is also in the host vault. Nothing in
+GitHub holds either, and nothing in the cluster reads them.
+
+What is missing for CI to sign and notarise, and who gives it:
+
+1. A Mac runner for this repository. Only Mikael can register it (`grit runner register` needs his GitHub
+   account). It must take only the signing job, which runs on a push to `master` or a dispatch, never on a pull
+   request. GitHub warns against self-hosted runners on public repositories, so this is his decision.
+2. The notary credentials on that runner, or in a protected GitHub environment. Both move an agent-only key
+   from the host vault to a new place, so Mikael must approve it.
+
+Without those, sign by hand on the Mac (`codesign --options runtime --timestamp`, then `notarytool submit
+--wait` and `stapler staple`), for the owner's Macs only.
+
+The release gate: no public release, no public artifact and no signed download until the author of mlx-asm
+answers https://github.com/lintware/mlx-asm/issues/7 or Mikael decides. If the author adds a licence, follow its
+terms, and look at the Mac App Store next (its sandbox is stricter).
 
 ## Tests
 
