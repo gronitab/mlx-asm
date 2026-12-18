@@ -62,7 +62,7 @@ REF_PLAIN_OBJ := $(patsubst src/ref/%.c,$(BUILD)/ref_%.o,$(REF_PLAIN_SRC))
 KERNEL_OBJ := $(ASM_OBJ) $(BUILD)/cpu_dispatch.o $(REF_PLAIN_OBJ) $(REF_OPT_OBJ) $(METAL_OBJ)
 MODEL_OBJ := $(BUILD)/gguf.o $(BUILD)/tokenizer.o $(BUILD)/model.o $(METAL_MODEL_OBJ)
 
-.PHONY: all test bench bench-0.8b clean mac-bench mac-mdns mac-tls mac-sandbox mac-app mac-screens mac-smoke mac-rehearsal
+.PHONY: all test bench bench-0.8b clean mac-bench mac-mdns mac-tls mac-sandbox mac-app mac-app-zip mac-screens mac-smoke mac-rehearsal
 
 all: $(BUILD)/mlx-asm $(BUILD)/test_dot $(BUILD)/test_kernels $(BUILD)/bench_dot $(BUILD)/bench_0_8b
 
@@ -166,6 +166,14 @@ mac-app:
 	  file build/app/QwenSplit.app/Contents/MacOS/QwenSplit build/app/QwenSplit.app/Contents/Resources/qwensplit \
 	    build/app/QwenSplit.app/Contents/Resources/mlx-asm/build/mlx-asm && \
 	  find build/app/QwenSplit.app -type f | sort ) 2>&1 | tee mac-app.txt
+
+# mac-app, then a zip of the app for the owner's own Macs: make mac-app-zip ZIP=<folder>. The folder
+# holds only QwenSplit.zip afterwards. The app is not for publication (docs/app.md).
+mac-app-zip: mac-app
+	@test -n "$(ZIP)" || { echo "give ZIP=<folder>"; exit 1; }
+	@set -o pipefail; ( mkdir -p "$(ZIP)" && find "$(ZIP)" -mindepth 1 -delete && \
+	  ditto -c -k --keepParent build/app/QwenSplit.app "$(ZIP)/QwenSplit.zip" && \
+	  ls -l "$(ZIP)" && git rev-parse HEAD ) 2>&1 | tee mac-app-zip.txt
 
 mac-screens:
 	@set -o pipefail; ( $(MACPATH) OUT=build/snap NO_ENGINE=1 app/build.sh && \
