@@ -83,9 +83,21 @@ enum Snapshot {
         if sized { w.contentView = v }
         v.layoutSubtreeIfNeeded()
         RunLoop.main.run(until: Date().addingTimeInterval(0.5)) // let SwiftUI lay out and draw
-        guard let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds) else { return }
+        guard let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds),
+              let out = v.bitmapImageRepForCachingDisplay(in: v.bounds) else { return }
         v.cacheDisplay(in: v.bounds, to: rep)
-        try? rep.representation(using: .png, properties: [:])?.write(to: url)
+        // A window's own background (a visual effect view) is not in the cache: paint it first,
+        // or light text in dark mode lands on nothing.
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: out)
+        (appearance ?? NSAppearance.currentDrawing()).performAsCurrentDrawingAppearance {
+            NSColor.windowBackgroundColor.setFill()
+            NSRect(origin: .zero, size: v.bounds.size).fill()
+        }
+        rep.draw(in: NSRect(origin: .zero, size: v.bounds.size), from: .zero, operation: .sourceOver, fraction: 1,
+                 respectFlipped: true, hints: nil)
+        NSGraphicsContext.restoreGraphicsState()
+        try? out.representation(using: .png, properties: [:])?.write(to: url)
         print("wrote \(url.path) \(Int(v.bounds.width))x\(Int(v.bounds.height))")
     }
 }
