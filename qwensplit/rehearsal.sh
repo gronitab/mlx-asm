@@ -27,7 +27,8 @@ eval "$(grep -o "curl -fsSk --pinnedpubkey '[^']*' https://[^ ]*/launcher" $Q/mi
 echo "2. the other Mac pairs and joins"
 HOME=$Q/macbook QWEN_MAX_MIB=${FAR:-5000} sh $Q/macbook/start.sh > $Q/far.log 2>&1 & far=$!
 for i in {1..30}; do code=$(sed -nE 's/.*PAIRING CODE ([0-9]{6}).*/\1/p' $Q/far.log | tail -1); [[ -n $code ]] && break; sleep 1; done
-grep -q "code $code," $Q/mini.log && $Q/dist/qwensplit -data $Q approve $code || echo "THE CODES DIFFER OR NONE CAME"
+if [[ -z $code ]]; then echo "   no code: the helper in $Q/macbook is paired from an earlier run"
+else grep -q "code $code," $Q/mini.log && $Q/dist/qwensplit -data $Q approve $code || echo "THE CODES DIFFER"; fi
 until_log '\[SPLIT\] layers' 400; up; ask "Name three uses for a mutex."; ask "Name three uses for a mutex."; free
 echo "3. the other Mac disappears"; pkill -9 -f "$Q/macbook/QwenShare/engine"; kill -9 $far; pkill -9 -f 'worker worker'
 t0=$SECONDS; n=$(grep -c 'engine started' $Q/mini.log); while [[ $(grep -c 'engine started' $Q/mini.log) == $n && $((SECONDS-t0)) -lt 60 ]]; do sleep 1; done; up; echo "   back after $((SECONDS-t0)) s"
