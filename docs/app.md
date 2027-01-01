@@ -61,7 +61,7 @@ One mechanism: the app runs `qwensplit` commands and reads their output. There i
     app/build.sh
 
 On a Mac this builds the app, `qwensplit` and the engine (for any Apple chip) into `build/app/QwenSplit.app`, and
-signs it ad hoc. Signing for other Macs: see CI, signing and the release gate. `swift build` in `app/` checks the Swift code alone.
+signs it ad hoc. Signing for other Macs: see Sign and notarise below. `swift build` in `app/` checks the Swift code alone.
 
 In a Linux pod, `. /opt/ios-linux/env.sh` first. The script then compiles the Swift code with `swiftc` against
 the Darwin SDK, and `qwensplit` with `GOOS=darwin`. The engine needs a Mac: give one with
@@ -80,27 +80,30 @@ stranger never runs on our self-hosted runners. It uploads no artifact and makes
 | `go vet` (Linux and macOS), `go test`, the macOS build of `qwensplit` | CI, on the org's `light` Linux runners, once they serve this repository (below) |
 | The Swift app | a pod (`. /opt/ios-linux/env.sh`) or the Mac (`make mac-app`). The CI runners have no Darwin SDK |
 | The engine | the Mac only (`make mac-app`). It needs Metal, and no Mac runner serves this repository |
-| Developer ID signature and notarisation | not wired. See below |
+| Developer ID signature and notarisation | a pod (`app/sign.sh`). See below |
 
 The org's runners do not take jobs from this repository yet. On 2026-12-18 a run waited 11 minutes while the
 `light` runner was idle. Most likely their runner group does not allow public repositories. An org admin must
 allow this repository in the group, and that also lets its `master` code reach the cluster network.
 
-What the fleet has for signing: the Mac holds a valid "Developer ID Application" identity of our team in its
-keychain. `grit codesign ensure` restores it from the agent-only host vault. `notarytool`
-on the Mac can notarise with the team's App Store Connect API key, which is also in the host vault. Nothing in
-GitHub holds either, and nothing in the cluster reads them.
+### Sign and notarise
 
-What is missing for CI to sign and notarise, and who gives it:
+Signing stays out of GitHub. The repository is public, and the certificate also signs other apps of the fleet.
+The fleet gives the keys to a pod of this project through its `desktop` rail, so neither a Mac runner nor a
+secret in GitHub is needed.
 
-1. A Mac runner for this repository. Only Mikael can register it (`grit runner register` needs his GitHub
-   account). It must take only the signing job, which runs on a push to `master` or a dispatch, never on a pull
-   request. GitHub warns against self-hosted runners on public repositories, so this is his decision.
-2. The notary credentials on that runner, or in a protected GitHub environment. Both move an agent-only key
-   from the host vault to a new place, so Mikael must approve it.
+1. Push the commit. On the Mac, `make mac-app-zip ZIP=build/zip` builds the app and the zip. Bring the zip to
+   the pod.
+2. In the pod, `app/sign.sh <that zip> <signed zip>`. It refuses an app of another commit than HEAD, or of a
+   tree with changes. It signs the five programs with the hardened runtime, checks each signature, waits for
+   Apple, and staples the ticket to the app.
+3. On the Mac, `make mac-signed SIGNED=<signed zip> KEEP=<folder>`. It marks the app as a download and asks
+   macOS: `spctl` must answer `source=Notarized Developer ID`.
+4. `make mac-rehearsal MODELS=<folder> APP=<the signed app>` runs the model with the signed programs, and with
+   their sandboxed copies as a helper. `spctl` runs no program, so only this shows that the hardened runtime
+   does not stop the engine. It needs the ports of the live service.
 
-Without those, sign by hand on the Mac (`codesign --options runtime --timestamp`, then `notarytool submit
---wait` and `stapler staple`), for the owner's Macs only.
+The engine compiles its shaders with Metal at run time and has no JIT of its own, so the app has no entitlements.
 
 The release gate: no public release, no public artifact and no signed download until the author of mlx-asm
 answers https://github.com/lintware/mlx-asm/issues/7 or Mikael decides. If the author adds a licence, follow its

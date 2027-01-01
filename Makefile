@@ -62,7 +62,7 @@ REF_PLAIN_OBJ := $(patsubst src/ref/%.c,$(BUILD)/ref_%.o,$(REF_PLAIN_SRC))
 KERNEL_OBJ := $(ASM_OBJ) $(BUILD)/cpu_dispatch.o $(REF_PLAIN_OBJ) $(REF_OPT_OBJ) $(METAL_OBJ)
 MODEL_OBJ := $(BUILD)/gguf.o $(BUILD)/tokenizer.o $(BUILD)/model.o $(METAL_MODEL_OBJ)
 
-.PHONY: all test bench bench-0.8b clean mac-bench mac-mdns mac-tls mac-sandbox mac-chain mac-split-chain test-split-chain mac-app mac-app-zip mac-screens mac-smoke mac-rehearsal
+.PHONY: all test bench bench-0.8b clean mac-bench mac-mdns mac-tls mac-sandbox mac-chain mac-split-chain test-split-chain mac-app mac-app-zip mac-signed mac-screens mac-smoke mac-rehearsal
 
 all: $(BUILD)/mlx-asm $(BUILD)/test_dot $(BUILD)/test_kernels $(BUILD)/bench_dot $(BUILD)/bench_0_8b
 
@@ -186,6 +186,20 @@ mac-app-zip: mac-app
 	  ditto -c -k --keepParent build/app/QwenSplit.app "$(ZIP)/QwenSplit.zip" && \
 	  ls -l "$(ZIP)" && git rev-parse HEAD ) 2>&1 | tee mac-app-zip.txt
 
+# What macOS says about an app that app/sign.sh signed: make mac-signed SIGNED=<zip>. The quarantine flag
+# makes it a download, as on another Mac. KEEP=<folder> puts the zip there when all the checks pass.
+mac-signed:
+	@test -f "$(SIGNED)" || { echo "give SIGNED=<zip of app/sign.sh>"; exit 1; }
+	@set -o pipefail; ( set -e; rm -rf build/signed; mkdir -p build/signed; ditto -x -k "$(SIGNED)" build/signed; \
+	  xattr -w com.apple.quarantine "0081;00000000;Safari;" build/signed/QwenSplit.app; \
+	  codesign --verify --deep --strict --verbose=2 build/signed/QwenSplit.app; \
+	  xcrun stapler validate build/signed/QwenSplit.app; \
+	  spctl -a -vv build/signed/QwenSplit.app 2>&1 | tee build/signed/spctl.txt; \
+	  grep -q "source=Notarized Developer ID" build/signed/spctl.txt; \
+	  build/signed/QwenSplit.app/Contents/Resources/qwensplit -data build/signed/data -share build/signed/share status >/dev/null; \
+	  if [ -n "$(KEEP)" ]; then mkdir -p "$(KEEP)"; cp "$(SIGNED)" "$(KEEP)/QwenSplit.zip"; ls -l "$(KEEP)"; fi; \
+	  echo "macOS accepts the app" ) 2>&1 | tee mac-signed.txt
+
 mac-screens:
 	@set -o pipefail; ( $(MACPATH) OUT=build/snap NO_ENGINE=1 app/build.sh && \
 	  rm -f screen-*.png && build/snap/QwenSplit.app/Contents/MacOS/QwenSplit --snapshot . ) 2>&1 | tee mac-screens.txt
@@ -194,9 +208,10 @@ mac-smoke:
 	@set -o pipefail; $(MACPATH) qwensplit/smoke.sh 2>&1 | tee mac-smoke.txt
 
 # rehearsal.sh with the real model, in its own data folder: make mac-rehearsal MODELS=<folder with the
-# model files> [LAN=<address>]. It needs ports 18111-18113 free, so a live service must pause first.
+# model files> [LAN=<address>] [APP=<QwenSplit.app>, to run the programs of that app]. It needs
+# ports 18111-18113 free, so a live service must pause first.
 mac-rehearsal:
-	@set -o pipefail; $(MACPATH) MODELS="$(MODELS)" LAN="$(LAN)" zsh qwensplit/mac-rehearsal.sh 2>&1 | tee mac-rehearsal.txt
+	@set -o pipefail; $(MACPATH) MODELS="$(MODELS)" LAN="$(LAN)" APP="$(APP)" zsh qwensplit/mac-rehearsal.sh 2>&1 | tee mac-rehearsal.txt
 
 # Three engines on this Mac with the real model (MLXASM-6): the model alone, then layers 0-12, 13-26 and
 # 27-39 in three processes. The two checksums must be the same. make mac-split-chain MODELS=<folder with

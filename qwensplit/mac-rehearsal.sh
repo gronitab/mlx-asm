@@ -1,6 +1,7 @@
 #!/bin/zsh
 # make mac-rehearsal: rehearsal.sh on this Mac, in its own data folder, with links to the model files.
 # MODELS is a folder that holds the model files; nothing is written there. REH is the data folder.
+# APP is a built QwenSplit.app: the rehearsal then runs its programs, and builds none.
 # LAN is this Mac's address (default: the address of en0 or en1). Ports 18111-18113 must be free.
 set -u
 ROOT=${0:A:h:h}
@@ -18,9 +19,18 @@ link() { # name, place in REH
 for n in Qwen4-35B-A3B-Q8_0-0000{1,2,3}-of-00003.gguf dflash.gguf; do link $n models/$n; done
 link q4a.bin q4a.bin
 echo "--- the data folder"; ls -la $REH $REH/models
-DIST=$REH/dist SRC=$ROOT sh $ROOT/qwensplit/build.sh > $REH/build.log 2>&1 || { tail -30 $REH/build.log; exit 1; }
+rm -rf $REH/dist
+if [[ -n ${APP:-} ]]; then
+  R=${APP:A}/Contents/Resources SRC=$R/mlx-asm
+  [[ -x $R/dist/qwensplit && -x $SRC/build/mlx-asm ]] || { echo "no programs in $APP"; exit 1; }
+  ln -s $R/dist $REH/dist
+  codesign -dvv $R/dist/mlx-asm 2>&1 | grep -E 'flags|Authority|TeamIdentifier'
+else
+  SRC=$ROOT
+  DIST=$REH/dist SRC=$SRC sh $ROOT/qwensplit/build.sh > $REH/build.log 2>&1 || { tail -30 $REH/build.log; exit 1; }
+fi
 echo "--- rehearsal, LAN $LAN, $(sysctl -n machdep.cpu.brand_string)"
-QWEN_DATA=$REH LAN=$LAN SRC=$ROOT zsh $ROOT/qwensplit/rehearsal.sh
+QWEN_DATA=$REH LAN=$LAN SRC=$SRC zsh $ROOT/qwensplit/rehearsal.sh
 rc=$?
 sleep 5
 echo "--- what is left"

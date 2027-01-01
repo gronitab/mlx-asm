@@ -49,22 +49,27 @@ elif [ "${NO_ENGINE:-}" != 1 ]; then
 fi
 cp "$ROOT"/src/metal/*.metal "$RES/mlx-asm/src/metal/"
 
+# The commit goes into the app, so that app/sign.sh can refuse an app of another commit.
+COMMIT=$(git -C "$ROOT" describe --always --dirty --abbrev=40 --exclude='*')
+BUILD=$(git -C "$ROOT" rev-list --count HEAD)
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
   <key>CFBundleExecutable</key><string>QwenSplit</string>
-  <key>CFBundleIdentifier</key><string>local.qwensplit.menubar</string>
+  <key>CFBundleIdentifier</key><string>io.github.gronitab.qwensplit</string>
   <key>CFBundleName</key><string>Qwen Split</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>0.1</string>
-  <key>CFBundleVersion</key><string>1</string>
+  <key>CFBundleVersion</key><string>$BUILD</string>
+  <key>QwenSplitCommit</key><string>$COMMIT</string>
   <key>LSMinimumSystemVersion</key><string>15.0</string>
   <key>LSUIElement</key><true/>
+  <key>NSLocalNetworkUsageDescription</key><string>Qwen Split finds your other Macs and runs the model together with them.</string>
 </dict></plist>
 PLIST
 
-# An ad-hoc signature: enough to run on the Mac that built it. Signing for other Macs is MLXASM-5.
+# An ad-hoc signature: enough to run on the Mac that built it. app/sign.sh signs for other Macs.
 if command -v codesign >/dev/null && [ "$(uname -s)" = Darwin ]; then
   codesign --force --deep -s - "$APP"
 fi
