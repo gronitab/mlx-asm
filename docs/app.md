@@ -98,10 +98,11 @@ secret in GitHub is needed.
    tree with changes. It signs the five programs with the hardened runtime, checks each signature, waits for
    Apple, and staples the ticket to the app.
 3. On the Mac, `make mac-signed SIGNED=<signed zip> KEEP=<folder>`. It marks the app as a download and asks
-   macOS: `spctl` must answer `source=Notarized Developer ID`.
-4. `make mac-rehearsal MODELS=<folder> APP=<the signed app>` runs the model with the signed programs, and with
-   their sandboxed copies as a helper. `spctl` runs no program, so only this shows that the hardened runtime
-   does not stop the engine. It needs the ports of the live service.
+   macOS: `spctl` must answer `source=Notarized Developer ID`. It then runs the signed engine on a model file
+   with no tensors, outside and inside the helper's sandbox: the engine must build all the GPU pipelines of
+   `qwen4.metal`. It loads no model and opens no port.
+4. `make mac-rehearsal MODELS=<folder> APP=<the signed app>` runs the real model with the signed programs. It
+   needs the ports of the live service, and it reads tens of GB from the disk with the model.
 
 The engine compiles its shaders with Metal at run time and has no JIT of its own, so the app has no entitlements.
 

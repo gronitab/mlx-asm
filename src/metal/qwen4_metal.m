@@ -8318,6 +8318,7 @@ int mlxasm_run_qwen4(const char *shard0_path, const char *shader_path,
         q4_slice_t out_hc_up   = q4_bind(dev, &mf, "output_hc_up.weight");
 
         const q4_tinfo_t *ple_ti = q4_find(&mf, "per_layer_token_embd.weight");
+        if (!ple_ti) { fprintf(stderr, "qwen4: missing tensor per_layer_token_embd.weight\n"); return -1; }
         const uint8_t *ple_cpu_base = (const uint8_t *)mf.shards[ple_ti->shard_idx].mmap_base
                                     + mf.shards[ple_ti->shard_idx].data_offset + ple_ti->offset;
 

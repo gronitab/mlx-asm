@@ -186,19 +186,12 @@ mac-app-zip: mac-app
 	  ditto -c -k --keepParent build/app/QwenSplit.app "$(ZIP)/QwenSplit.zip" && \
 	  ls -l "$(ZIP)" && git rev-parse HEAD ) 2>&1 | tee mac-app-zip.txt
 
-# What macOS says about an app that app/sign.sh signed: make mac-signed SIGNED=<zip>. The quarantine flag
-# makes it a download, as on another Mac. KEEP=<folder> puts the zip there when all the checks pass.
+# What macOS says about an app that app/sign.sh signed, and whether its engine still works: make mac-signed
+# SIGNED=<zip>. KEEP=<folder> puts the zip there when all the checks pass.
 mac-signed:
 	@test -f "$(SIGNED)" || { echo "give SIGNED=<zip of app/sign.sh>"; exit 1; }
-	@set -o pipefail; ( set -e; rm -rf build/signed; mkdir -p build/signed; ditto -x -k "$(SIGNED)" build/signed; \
-	  xattr -w com.apple.quarantine "0081;00000000;Safari;" build/signed/QwenSplit.app; \
-	  codesign --verify --deep --strict --verbose=2 build/signed/QwenSplit.app; \
-	  xcrun stapler validate build/signed/QwenSplit.app; \
-	  spctl -a -vv build/signed/QwenSplit.app 2>&1 | tee build/signed/spctl.txt; \
-	  grep -q "source=Notarized Developer ID" build/signed/spctl.txt; \
-	  build/signed/QwenSplit.app/Contents/Resources/qwensplit -data build/signed/data -share build/signed/share status >/dev/null; \
-	  if [ -n "$(KEEP)" ]; then mkdir -p "$(KEEP)"; cp "$(SIGNED)" "$(KEEP)/QwenSplit.zip"; ls -l "$(KEEP)"; fi; \
-	  echo "macOS accepts the app" ) 2>&1 | tee mac-signed.txt
+	@set -o pipefail; ( zsh app/check-signed.sh "$(SIGNED)" build/signed && \
+	  if [ -n "$(KEEP)" ]; then mkdir -p "$(KEEP)" && cp "$(SIGNED)" "$(KEEP)/QwenSplit.zip" && ls -l "$(KEEP)"; fi ) 2>&1 | tee mac-signed.txt
 
 mac-screens:
 	@set -o pipefail; ( $(MACPATH) OUT=build/snap NO_ENGINE=1 app/build.sh && \
